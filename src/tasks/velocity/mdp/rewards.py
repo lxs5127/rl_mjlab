@@ -5,9 +5,11 @@ from typing import TYPE_CHECKING
 import torch
 
 from mjlab.entity import Entity
+from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import BuiltinSensor, ContactSensor
+from mjlab.terrains import BoxPyramidStairsTerrainCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
 from mjlab.utils.lab_api.string import (
   resolve_matching_names_values,
@@ -249,6 +251,100 @@ def soft_landing(
       active = (total_command > command_threshold).float()
       cost = cost * active
   return cost
+
+
+class stair_foot_edge_cost(ManagerTermBase):
+  """Penalize new support contacts near the edges of pyramid stair treads."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    sensor: ContactSensor = env.scene[cfg.params["sensor_name"]]
+    self._was_supporting = torch.zeros(
+      (env.num_envs, len(sensor.primary_names)), dtype=torch.bool, device=env.device
+    )
+    self._edge_half_sizes: torch.Tensor | None = None
+
+    terrain = env.scene.terrain
+    generator = terrain.cfg.terrain_generator if terrain is not None else None
+    # Only the curriculum layout has a known stair configuration for each column.
+    if terrain is None or generator is None or not generator.curriculum:
+      return
+    origins = terrain.terrain_origins
+    assert origins is not None
+    self._grid_shape = torch.tensor(origins.shape[:2], device=env.device)
+    self._tile_size = torch.tensor(generator.size, device=env.device)
+    self._has_elevation = origins[..., 2].abs() > 1e-6
+
+    edges_by_column: list[list[tuple[float, float]]] = []
+    for subterrain in generator.sub_terrains.values():
+      edges: list[tuple[float, float]] = []
+      if isinstance(subterrain, BoxPyramidStairsTerrainCfg) and not subterrain.holes:
+        size_x, size_y = generator.size
+        border, width = subterrain.border_width, subterrain.step_width
+        # Match mjlab's geometry, including the outer riser and the central platform.
+        span = min(size_x, size_y) - 2 * border - subterrain.platform_width
+        num_steps = max(0, int(span / (2 * width)))
+        edges = [
+          (size_x / 2 - border - step * width, size_y / 2 - border - step * width)
+          for step in range(num_steps + 1)
+        ]
+      edges_by_column.append(edges)
+
+    max_edges = max(map(len, edges_by_column), default=0)
+    if max_edges:
+      self._edge_half_sizes = torch.full(
+        (len(edges_by_column), max_edges, 2), torch.inf, device=env.device
+      )
+      for column, edges in enumerate(edges_by_column):
+        if edges:
+          self._edge_half_sizes[column, : len(edges)] = torch.tensor(
+            edges, device=env.device
+          )
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    self._was_supporting[slice(None) if env_ids is None else env_ids] = False
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str,
+    edge_margin: float,
+    command_threshold: float = 0.1,
+  ) -> torch.Tensor:
+    if self._edge_half_sizes is None:
+      return torch.zeros(env.num_envs, device=env.device)
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    data = sensor.data
+    assert data.found is not None and data.normal is not None and data.pos is not None
+    # Contact normals point from foot to terrain. Exclude brushes against risers.
+    slots = sensor.cfg.num_slots
+    support = (data.found > 0) & (data.normal[..., 2] < -0.5)
+    supporting = support.unflatten(1, (-1, slots)).any(dim=-1)
+    touchdown = supporting & ~self._was_supporting
+    self._was_supporting.copy_(supporting)
+
+    # Robots may cross tile boundaries. Find the tile under each contact in the grid.
+    grid_xy = data.pos[..., :2] / self._tile_size + self._grid_shape / 2
+    tile_xy = grid_xy.floor()
+    in_grid = ((tile_xy >= 0) & (tile_xy < self._grid_shape)).all(dim=-1)
+    row, col = tile_xy.long().clamp_min(0).minimum(self._grid_shape - 1).unbind(dim=-1)
+    local_xy = ((grid_xy - tile_xy - 0.5) * self._tile_size).abs()
+
+    delta = local_xy.unsqueeze(-2) - self._edge_half_sizes[col]
+    outside = torch.linalg.vector_norm(delta.clamp_min(0), dim=-1)
+    inside = delta.amax(dim=-1).clamp_max(0)
+    edge_distance = (outside + inside).abs().amin(dim=-1)
+    penalty = (1.0 - edge_distance / edge_margin).clamp(0, 1)
+    stair_support = support & in_grid & self._has_elevation[row, col]
+    penalty = torch.where(stair_support, penalty, 0.0)
+    per_foot = penalty.unflatten(1, (-1, slots)).amax(dim=-1)
+
+    command = env.command_manager.get_command(command_name)
+    assert command is not None
+    moving = torch.linalg.vector_norm(command[:, :2], dim=1) + command[:, 2].abs()
+    return (per_foot * touchdown).sum(dim=-1) * (moving > command_threshold)
 
 
 class variable_posture:
