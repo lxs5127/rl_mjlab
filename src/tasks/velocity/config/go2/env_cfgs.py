@@ -22,7 +22,7 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   """Create Unitree GO2 rough terrain velocity configuration."""
   cfg = make_velocity_env_cfg()
 
-  cfg.sim.mujoco.ccd_iterations = 500
+  cfg.sim.mujoco.ccd_iterations = 50
   cfg.sim.contact_sensor_maxmatch = 500
   # Let MuJoCo-Warp 3.11 size the contact buffer from the compiled model.
   cfg.sim.nconmax = None
