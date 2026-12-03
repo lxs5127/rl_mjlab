@@ -10,20 +10,20 @@ import torch
 import tyro
 import yaml
 
+from mjlab import TYRO_FLAGS
 from mjlab.envs import ManagerBasedRlEnv
 from mjlab.rl import MjlabOnPolicyRunner, RslRlVecEnvWrapper
-from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg, load_runner_cls
-from mjlab.tasks.tracking.mdp import MotionCommandCfg
+from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.utils.torch import configure_torch_backends
 from mjlab.utils.wrappers import VideoRecorder
 from mjlab.viewer import NativeMujocoViewer, ViserPlayViewer
+from src.tasks import list_go2_tasks
 
 
 @dataclass(frozen=True)
 class PlayConfig:
   agent: Literal["zero", "random", "trained"] = "trained"
   checkpoint_file: str | None = None
-  motion_file: str | None = None
   num_envs: int | None = None
   device: str | None = None
   video: bool = False
@@ -33,10 +33,7 @@ class PlayConfig:
   camera: int | str | None = None
   viewer: Literal["auto", "native", "viser"] = "auto"
   no_terminations: bool = False
-  """Disable all termination conditions (useful for viewing motions with dummy agents)."""
-
-  # Internal flag used by demo script.
-  _demo_mode: tyro.conf.Suppress[bool] = False
+  """Disable all episode termination conditions."""
 
 
 def load_saved_agent_config(checkpoint: Path, defaults: dict) -> dict:
@@ -81,37 +78,10 @@ def run_play(task_id: str, cfg: PlayConfig):
   DUMMY_MODE = cfg.agent in {"zero", "random"}
   TRAINED_MODE = not DUMMY_MODE
 
-  # Disable terminations if requested (useful for viewing motions).
   if cfg.no_terminations:
     env_cfg.terminations = {}
     print("[INFO]: Terminations disabled")
 
-  # Check if this is a tracking task by checking for motion command.
-  is_tracking_task = "motion" in env_cfg.commands and isinstance(
-    env_cfg.commands["motion"], MotionCommandCfg
-  )
-
-  if is_tracking_task and cfg._demo_mode:
-    # Demo mode: use uniform sampling to see more diversity with num_envs > 1.
-    motion_cmd = env_cfg.commands["motion"]
-    assert isinstance(motion_cmd, MotionCommandCfg)
-    motion_cmd.sampling_mode = "uniform"
-
-  if is_tracking_task:
-    motion_cmd = env_cfg.commands["motion"]
-    assert isinstance(motion_cmd, MotionCommandCfg)
-
-    # Motion data is required for both dummy and trained tracking policies.
-    motion_file = (
-      cfg.motion_file if cfg.motion_file is not None else motion_cmd.motion_file
-    )
-    if not motion_file:
-      raise ValueError("Tracking tasks require --motion-file /path/to/motion.npz.")
-    motion_path = Path(motion_file).expanduser().resolve()
-    if not motion_path.is_file():
-      raise FileNotFoundError(f"Motion file not found: {motion_path}")
-    motion_cmd.motion_file = str(motion_path)
-    print(f"[INFO]: Using local motion file: {motion_path}")
   log_dir: Path | None = None
   resume_path: Path | None = None
   if TRAINED_MODE:
@@ -196,30 +166,21 @@ def run_play(task_id: str, cfg: PlayConfig):
 
 
 def main():
-  # Parse first argument to choose the task.
-  # Import tasks to populate the registry.
-  import mjlab.tasks  # noqa: F401
-  import src.tasks  # noqa: F401
-
-  all_tasks = list_tasks()
   chosen_task, remaining_args = tyro.cli(
-    tyro.extras.literal_type_from_choices(all_tasks),
+    tyro.extras.literal_type_from_choices(list_go2_tasks()),
     add_help=False,
     return_unknown_args=True,
-    config=mjlab.TYRO_FLAGS,
+    config=TYRO_FLAGS,
   )
-
-  # Parse the rest of the arguments + allow overriding env_cfg and agent_cfg.
-  agent_cfg = load_rl_cfg(chosen_task)
 
   args = tyro.cli(
     PlayConfig,
     args=remaining_args,
     default=PlayConfig(),
     prog=sys.argv[0] + f" {chosen_task}",
-    config=mjlab.TYRO_FLAGS,
+    config=TYRO_FLAGS,
   )
-  del remaining_args, agent_cfg
+  del remaining_args
 
   run_play(chosen_task, args)
 

@@ -4,6 +4,8 @@ project(go2_controller)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
+list(APPEND CMAKE_PREFIX_PATH "/opt/unitree_robotics/lib/cmake")
+find_package(unitree_sdk2 REQUIRED CONFIG)
 find_package(Boost REQUIRED COMPONENTS program_options)
 find_package(yaml-cpp REQUIRED)
 
@@ -17,15 +19,13 @@ endif()
 
 include_directories(
   /usr/include/eigen3
-  /usr/local/include/ddscxx
-  /usr/local/include/iceoryx/v2.0.2
   include
   ${ONNXRUNTIME_DIR}/include
   ${PROJECT_SOURCE_DIR}/../../include/
 )
 
 link_libraries(
-  unitree_sdk2 ddsc ddscxx rt pthread
+  unitree_sdk2 rt pthread
   Boost::program_options yaml-cpp fmt
   ${ONNXRUNTIME_DIR}/lib/libonnxruntime.so.1.22.0
 )

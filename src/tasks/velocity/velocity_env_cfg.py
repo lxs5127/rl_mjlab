@@ -215,7 +215,7 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
   commands: dict[str, CommandTermCfg] = {
     "twist": UniformVelocityCommandCfg(
       entity_name="robot",
-      resampling_time_range=(3.0, 8.0),
+      resampling_time_range=(10.0, 15.0),
       rel_standing_envs=0.05,
       heading_command=True,
       heading_control_stiffness=0.5,
@@ -435,7 +435,7 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
             "lin_vel_y": (-0.5, 0.5),
             "ang_vel_z": (-1.0, 1.0),
           },
-          {"step": 5000 * 24, "lin_vel_x": (-1.0, 2.0), "lin_vel_y": (-1.0, 1.0)},
+          {"step": 50000 * 24, "lin_vel_x": (-1.0, 2.0), "lin_vel_y": (-1.0, 1.0)},
         ],
       },
     ),
@@ -449,7 +449,20 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
     scene=SceneCfg(
       terrain=TerrainEntityCfg(
         terrain_type="generator",
-        terrain_generator=replace(ROUGH_TERRAINS_CFG),
+        terrain_generator=replace(
+          ROUGH_TERRAINS_CFG,
+          # Assign 70% of environments to stairs and split the rest equally.
+          sub_terrains={
+            name: replace(ROUGH_TERRAINS_CFG.sub_terrains[name], proportion=proportion)
+            for name, proportion in {
+              "flat": 0.10,
+              "pyramid_stairs": 0.35,
+              "pyramid_stairs_inv": 0.35,
+              "wave_terrain": 0.10,
+              "random_rough": 0.10,
+            }.items()
+          },
+        ),
         max_init_terrain_level=5,
       ),
       sensors=(terrain_scan,),

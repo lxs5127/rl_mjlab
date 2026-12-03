@@ -89,7 +89,7 @@ def self_collision_cost(
   sensor_name: str,
   force_threshold: float = 10.0,
 ) -> torch.Tensor:
-  """Penalize self-collisions.
+  """Penalize contacts reported by the selected sensor.
 
   When the sensor provides force history (from ``history_length > 0``),
   counts substeps where any contact force exceeds *force_threshold*.

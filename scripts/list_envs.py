@@ -1,27 +1,24 @@
-"""Script to list mjlab environments."""
+"""Script to list Go2 environments."""
 
 import tyro
 from prettytable import PrettyTable
 
-import mjlab
-import mjlab.tasks  # noqa: F401
-import src.tasks  # noqa: F401
-from mjlab.tasks.registry import list_tasks
+from mjlab import TYRO_FLAGS
+from src.tasks import list_go2_tasks
 
 
 def list_environments(keyword: str | None = None):
-  """List all registered environments.
+  """List registered Go2 environments.
 
   Args:
     keyword: Optional filter to only show environments containing this keyword.
   """
   table = PrettyTable(["#", "Task ID"])
-  table.title = "Available Environments in mjlab"
+  table.title = "Available Go2 Environments"
   table.align["Task ID"] = "l"
 
-  all_tasks = list_tasks()
   idx = 0
-  for task_id in all_tasks:
+  for task_id in list_go2_tasks():
     try:
       # Optionally filter by keyword.
       if keyword and keyword.lower() not in task_id.lower():
@@ -42,7 +39,7 @@ def list_environments(keyword: str | None = None):
 
 
 def main():
-  return tyro.cli(list_environments, config=mjlab.TYRO_FLAGS)
+  return tyro.cli(list_environments, config=TYRO_FLAGS)
 
 
 if __name__ == "__main__":

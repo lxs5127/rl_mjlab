@@ -24,7 +24,7 @@ setup(
     ],
   },
   version="0.0.1",
-  description="Reinforcement learning for Unitree robots with mjlab.",
+  description="Reinforcement learning for Unitree Go2 with mjlab.",
   license="Apache-2.0",
   python_requires=">=3.10,<3.14",
   install_requires=INSTALL_REQUIRES,

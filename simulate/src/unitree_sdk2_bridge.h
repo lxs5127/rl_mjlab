@@ -5,9 +5,6 @@
 #include <unitree/robot/channel/channel_publisher.hpp>
 #include <unitree/robot/channel/channel_subscriber.hpp>
 #include <unitree/dds_wrapper/robots/go2/go2.h>
-#include <unitree/dds_wrapper/robots/g1/g1.h>
-#include <unitree/idl/hg/BmsState_.hpp>
-#include <unitree/idl/hg/IMUState_.hpp>
 
 #include <algorithm>
 #include <cmath>
@@ -120,15 +117,11 @@ protected:
     void resetSensorIndices()
     {
         num_motor_ = 0;
-        dim_motor_sensor_ = 0;
         imu_quat_adr_ = -1;
         imu_gyro_adr_ = -1;
         imu_acc_adr_ = -1;
         frame_pos_adr_ = -1;
         frame_vel_adr_ = -1;
-        secondary_imu_quat_adr_ = -1;
-        secondary_imu_gyro_adr_ = -1;
-        secondary_imu_acc_adr_ = -1;
     }
 
     void initJoystick()
@@ -153,25 +146,20 @@ protected:
     void _check_sensor()
     {
         num_motor_ = mj_model_->nu;
-        dim_motor_sensor_ = MOTOR_SENSOR_NUM * num_motor_;
 
         auto findAdr = [this](const char* name) -> int {
             const int id = mj_name2id(mj_model_, mjOBJ_SENSOR, name);
             return id >= 0 ? mj_model_->sensor_adr[id] : -1;
         };
 
-        imu_quat_adr_           = findAdr("imu_quat");
-        imu_gyro_adr_           = findAdr("imu_gyro");
-        imu_acc_adr_            = findAdr("imu_acc");
-        frame_pos_adr_          = findAdr("frame_pos");
-        frame_vel_adr_          = findAdr("frame_vel");
-        secondary_imu_quat_adr_ = findAdr("secondary_imu_quat");
-        secondary_imu_gyro_adr_ = findAdr("secondary_imu_gyro");
-        secondary_imu_acc_adr_  = findAdr("secondary_imu_acc");
+        imu_quat_adr_  = findAdr("imu_quat");
+        imu_gyro_adr_  = findAdr("imu_gyro");
+        imu_acc_adr_   = findAdr("imu_acc");
+        frame_pos_adr_ = findAdr("frame_pos");
+        frame_vel_adr_ = findAdr("frame_vel");
     }
 
     int num_motor_ = 0;
-    int dim_motor_sensor_ = 0;
 
     mjModel* mj_model_ = nullptr;
     mjData* mj_data_ = nullptr;
@@ -184,21 +172,18 @@ protected:
     int frame_pos_adr_ = -1;
     int frame_vel_adr_ = -1;
 
-    int secondary_imu_quat_adr_ = -1;
-    int secondary_imu_gyro_adr_ = -1;
-    int secondary_imu_acc_adr_ = -1;
-
     std::shared_ptr<unitree::common::UnitreeJoystick> joystick = nullptr;
 };
 
-template <typename LowCmd_t, typename LowState_t>
-class RobotBridge : public UnitreeSDK2BridgeBase
+class Go2Bridge : public UnitreeSDK2BridgeBase
 {
+    using LowCmd_t = unitree::robot::go2::subscription::LowCmd;
+    using LowState_t = unitree::robot::go2::publisher::LowState;
     using HighState_t = unitree::robot::go2::publisher::SportModeState;
     using WirelessController_t = unitree::robot::go2::publisher::WirelessController;
 
 public:
-    RobotBridge(mjModel* model, mjData* data, std::recursive_mutex* sim_mtx = nullptr)
+    Go2Bridge(mjModel* model, mjData* data, std::recursive_mutex* sim_mtx = nullptr)
     : UnitreeSDK2BridgeBase(model, data, sim_mtx)
     {
         lowcmd = std::make_shared<LowCmd_t>("rt/lowcmd");
@@ -207,7 +192,7 @@ public:
         wireless_controller = std::make_unique<WirelessController_t>();
     }
 
-    ~RobotBridge() override
+    ~Go2Bridge() override
     {
         stop();
     }
@@ -223,7 +208,7 @@ public:
         thread_.reset();
     }
 
-    virtual void run()
+    void run()
     {
         auto sim_lock = lockSim();
 
@@ -298,55 +283,4 @@ public:
 
 private:
     unitree::common::RecurrentThreadPtr thread_;
-};
-
-using Go2Bridge = RobotBridge<unitree::robot::go2::subscription::LowCmd, unitree::robot::go2::publisher::LowState>;
-
-class G1Bridge : public RobotBridge<unitree::robot::g1::subscription::LowCmd, unitree::robot::g1::publisher::LowState>
-{
-public:
-    G1Bridge(mjModel* model, mjData* data, std::recursive_mutex* sim_mtx = nullptr)
-    : RobotBridge(model, data, sim_mtx)
-    {
-        if (param::config.robot.find("g1") != std::string::npos) {
-            const auto scene = param::config.robot_scene.filename().string();
-            lowstate->msg_.mode_machine() = (scene.find("23") != std::string::npos) ? 4 : 5;
-        }
-
-        bmsstate = std::make_unique<BmsState_t>("rt/lf/bmsstate");
-        bmsstate->msg_.soc() = 100;
-
-        secondary_imustate = std::make_unique<IMUState_t>("rt/secondary_imu");
-    }
-
-    ~G1Bridge() override
-    {
-        stop();
-    }
-
-    void run() override
-    {
-        auto sim_lock = lockSim();
-
-        RobotBridge::run();
-
-        if (secondary_imustate->trylock()) {
-            writeImuState(
-                secondary_imustate->msg_,
-                secondary_imu_quat_adr_,
-                secondary_imu_gyro_adr_,
-                secondary_imu_acc_adr_);
-            secondary_imustate->unlockAndPublish();
-        }
-
-        // In practice, bmsstate is sent at a low frequency; here it is sent with the main loop.
-        if (bmsstate->trylock()) {
-            bmsstate->unlockAndPublish();
-        }
-    }
-
-    using BmsState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::BmsState_>;
-    using IMUState_t = unitree::robot::RealTimePublisher<unitree_hg::msg::dds_::IMUState_>;
-    std::unique_ptr<BmsState_t> bmsstate;
-    std::unique_ptr<IMUState_t> secondary_imustate;
 };

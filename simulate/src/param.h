@@ -63,7 +63,7 @@ inline po::variables_map helper(int argc, char** argv)
         ("help,h", "Show help message")
         ("domain_id,i", po::value<int>(&config.domain_id), "DDS domain ID; -i 0")
         ("network,n", po::value<std::string>(&config.interface), "DDS network interface; -n eth0")
-        ("robot,r", po::value<std::string>(&config.robot), "Robot type; -r go2")
+        ("robot,r", po::value<std::string>(&config.robot), "Robot type (go2)")
         ("scene,s", po::value<std::filesystem::path>(&config.robot_scene), "Robot scene file; -s scene_terrain.xml")
         ("use_joystick,j", po::value<int>(&config.use_joystick), "Use physical joystick (0/1); -j 0")
     ;
@@ -76,6 +76,12 @@ inline po::variables_map helper(int argc, char** argv)
     {
         std::cout << desc << std::endl;
         exit(0);
+    }
+
+    if (config.robot != "go2")
+    {
+        std::cerr << "Unsupported robot '" << config.robot << "'. Use go2.\n";
+        exit(EXIT_FAILURE);
     }
 
     return vm;

@@ -50,10 +50,10 @@ conda activate unitree_rl_mjlab
 
 ### 2.1 Download the Project
 
-Clone the repository using Git:
+Replace `GITHUB_OWNER` with the GitHub username that owns the Go2 RL Mjlab repository.
 
 ```bash
-git clone https://github.com/unitreerobotics/unitree_rl_mjlab.git
+git clone https://github.com/GITHUB_OWNER/go2_rl_mjlab.git
 ```
 
 ### 2.2 Install Dependencies
@@ -63,15 +63,17 @@ sudo apt install -y libyaml-cpp-dev libboost-all-dev libeigen3-dev libspdlog-dev
 ```
 
 `setup.py` reads the exact runtime pins from `requirements/runtime.txt` automatically.
-Navigate to the project root directory and install them with:
+Enter the repository directory to install the project:
 
 ```bash
-cd unitree_rl_mjlab
+cd go2_rl_mjlab
 pip install -e .
 ```
 
 This project pins `mjlab==1.6.0`, `mujoco==3.11.0`, `mujoco-warp==3.11.0`,
 `rsl-rl-lib==5.4.2`, `torch==2.9.1`, and `torchvision==0.24.1`.
+W&B is pinned to `wandb==0.28.0`: RSL-RL 5.4.2 still passes `start_method`,
+which W&B removed in 0.29, causing training log initialization to fail with newer versions.
 Direct and transitive runtime dependencies use exact `==` pins. Environment markers select
 compatible fixed versions for Python 3.10–3.13; Python 3.11 is recommended.
 CPU/CUDA wheels may use different builds of the same public version.
@@ -86,11 +88,6 @@ python -m pip check
 
 The v1.6 CLI uses Python collection syntax, e.g. `--gpu-ids '[0, 1]'` and
 `--agent.actor.hidden-dims '(512, 256, 128)'`.
-
-G1 tracking now uses the local model and its default joint angles. H2 velocity tasks use
-`H2_ACTION_SCALE`. These changes affect policy inputs or action semantics: validate existing
-checkpoints against their original training configuration. Retrained policies must be deployed
-with their exported default joint angles and action scales.
 
 ## Summary
 

@@ -3,28 +3,28 @@
 import logging
 import os
 import sys
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 
 import tyro
 
+from mjlab import TYRO_FLAGS
 from mjlab.envs import ManagerBasedRlEnv, ManagerBasedRlEnvCfg
 from mjlab.rl import MjlabOnPolicyRunner, RslRlBaseRunnerCfg, RslRlVecEnvWrapper
-from mjlab.tasks.registry import list_tasks, load_env_cfg, load_rl_cfg, load_runner_cls
-from mjlab.tasks.tracking.mdp import MotionCommandCfg
+from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.utils.gpu import select_gpus
 from mjlab.utils.os import dump_yaml, get_checkpoint_path
 from mjlab.utils.torch import configure_torch_backends
 from mjlab.utils.wrappers import VideoRecorder
+from src.tasks import list_go2_tasks
 
 
 @dataclass(frozen=True)
 class TrainConfig:
   env: ManagerBasedRlEnvCfg
   agent: RslRlBaseRunnerCfg
-  motion_file: str | None = None
   video: bool = False
   video_length: int = 200
   video_interval: int = 2000
@@ -35,7 +35,7 @@ class TrainConfig:
   @staticmethod
   def from_task(task_id: str) -> "TrainConfig":
     env_cfg = load_env_cfg(task_id)
-    agent_cfg = replace(load_rl_cfg(task_id), logger="tensorboard")
+    agent_cfg = load_rl_cfg(task_id)
     return TrainConfig(env=env_cfg, agent=agent_cfg)
 
 
@@ -61,25 +61,6 @@ def run_train(
   cfg.env.seed = seed
 
   print(f"[INFO] Training with: device={device}, seed={seed}, rank={rank}")
-
-  # Check if this is a tracking task by checking for motion command.
-  is_tracking_task = "motion" in cfg.env.commands and isinstance(
-    cfg.env.commands["motion"], MotionCommandCfg
-  )
-
-  if is_tracking_task:
-    motion_cmd = cfg.env.commands["motion"]
-    assert isinstance(motion_cmd, MotionCommandCfg)
-    motion_file = (
-      cfg.motion_file if cfg.motion_file is not None else motion_cmd.motion_file
-    )
-    if not motion_file:
-      raise ValueError("For tracking tasks, --motion-file must be set ...")
-    motion_path = Path(motion_file).expanduser().resolve()
-    if not motion_path.is_file():
-      raise FileNotFoundError(f"Motion file not found: {motion_path}")
-    motion_cmd.motion_file = str(motion_path)
-    print(f"[INFO] Using local motion file: {motion_cmd.motion_file}")
 
   # Enable NaN guard if requested.
   if cfg.enable_nan_guard:
@@ -198,17 +179,11 @@ def launch_training(task_id: str, args: TrainConfig | None = None):
 
 
 def main():
-  # Parse first argument to choose the task.
-  # Import tasks to populate the registry.
-  import mjlab.tasks  # noqa: F401
-  import src.tasks  # noqa: F401
-
-  all_tasks = list_tasks()
   chosen_task, remaining_args = tyro.cli(
-    tyro.extras.literal_type_from_choices(all_tasks),
+    tyro.extras.literal_type_from_choices(list_go2_tasks()),
     add_help=False,
     return_unknown_args=True,
-    config=mjlab.TYRO_FLAGS,
+    config=TYRO_FLAGS,
   )
 
   args = tyro.cli(
@@ -216,7 +191,7 @@ def main():
     args=remaining_args,
     default=TrainConfig.from_task(chosen_task),
     prog=sys.argv[0] + f" {chosen_task}",
-    config=mjlab.TYRO_FLAGS,
+    config=TYRO_FLAGS,
   )
   del remaining_args
 

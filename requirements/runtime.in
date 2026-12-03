@@ -19,7 +19,8 @@ tensordict==0.14.3
 tensorboard==2.21.0
 onnxscript==0.7.2
 onnx==1.23.2
-wandb==0.31.0
+# RSL-RL 5.4.2 still passes Settings(start_method=...), removed in W&B 0.29.
+wandb==0.28.0
 prettytable==3.16.0
 tqdm==4.70.1
 PyYAML==6.0.3

@@ -115,11 +115,7 @@ namespace
 
   void UpdateBandAttachedLink(const mjModel *model)
   {
-    int body_id = mj_name2id(model, mjOBJ_BODY, "torso_link");
-    if (body_id < 0)
-    {
-      body_id = mj_name2id(model, mjOBJ_BODY, "base_link");
-    }
+    int body_id = mj_name2id(model, mjOBJ_BODY, "base_link");
     param::config.band_attached_link.store(body_id >= 0 ? 6 * body_id : -1);
   }
 
@@ -351,6 +347,16 @@ namespace
           loadError[error_length - 1] = '\0';
         }
       }
+    }
+
+    if (mnew && (mnew->nu > NUM_MOTOR_IDL_GO ||
+                 mnew->nsensordata < MOTOR_SENSOR_NUM * mnew->nu))
+    {
+      mj_deleteModel(mnew);
+      mnew = nullptr;
+      std::snprintf(loadError, sizeof(loadError),
+                    "Go2 DDS requires at most %d motors and %d sensor values per motor.",
+                    NUM_MOTOR_IDL_GO, MOTOR_SENSOR_NUM);
     }
 
     mju::strcpy_arr(sim.load_error, loadError);
@@ -622,17 +628,10 @@ void UnitreeSdk2BridgeThread(mj::Simulate *sim)
 
   unitree::robot::ChannelFactory::Instance()->Init(param::config.domain_id, param::config.interface);
 
-  std::unique_ptr<UnitreeSDK2BridgeBase> interface = nullptr;
+  std::unique_ptr<Go2Bridge> interface;
   {
     const std::unique_lock<std::recursive_mutex> lock(sim->mtx);
-    if (m->nu > NUM_MOTOR_IDL_GO)
-    {
-      interface = std::make_unique<G1Bridge>(m, d, &sim->mtx);
-    }
-    else
-    {
-      interface = std::make_unique<Go2Bridge>(m, d, &sim->mtx);
-    }
+    interface = std::make_unique<Go2Bridge>(m, d, &sim->mtx);
   }
 
   {

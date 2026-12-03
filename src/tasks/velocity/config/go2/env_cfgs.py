@@ -1,8 +1,10 @@
 """Unitree GO2 velocity environment configurations."""
 
+from dataclasses import replace
+
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
-from mjlab.managers import TerminationTermCfg
+from mjlab.managers import RewardTermCfg, TerminationTermCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg, RayCastSensorCfg
 from src.assets.robots import (
@@ -16,9 +18,7 @@ from src.tasks.velocity.velocity_env_cfg import (
 )
 
 
-def unitree_go2_rough_env_cfg(
-  play: bool = False,
-) -> ManagerBasedRlEnvCfg:
+def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   """Create Unitree GO2 rough terrain velocity configuration."""
   cfg = make_velocity_env_cfg()
 
@@ -39,6 +39,8 @@ def unitree_go2_rough_env_cfg(
   site_names = ("FR", "FL", "RR", "RL")
   configure_foot_height_sensor(cfg, site_names)
   geom_names = tuple(f"{name}_foot_collision" for name in foot_names)
+  calf2_geom_names = tuple(f"{name}_calf2_collision" for name in foot_names)
+  contact_force_threshold = 10.0
 
   feet_ground_cfg = ContactSensorCfg(
     name="feet_ground_contact",
@@ -56,8 +58,8 @@ def unitree_go2_rough_env_cfg(
       entity="robot",
       # Grab all collision geoms...
       pattern=r".*_collision\d*$",
-      # Except for the foot geoms.
-      exclude=tuple(geom_names),
+      # Exclude feet and the distal calf geoms handled by the reward.
+      exclude=geom_names + calf2_geom_names,
     ),
     secondary=ContactMatch(mode="body", pattern="terrain"),
     fields=("found", "force"),
@@ -65,9 +67,23 @@ def unitree_go2_rough_env_cfg(
     num_slots=1,
     history_length=4,
   )
+  calf2_ground_cfg = replace(
+    nonfoot_ground_cfg,
+    name="calf2_ground_touch",
+    primary=ContactMatch(mode="geom", pattern=calf2_geom_names, entity="robot"),
+  )
   cfg.scene.sensors = (cfg.scene.sensors or ()) + (
     feet_ground_cfg,
     nonfoot_ground_cfg,
+    calf2_ground_cfg,
+  )
+  cfg.rewards["calf2_collision"] = RewardTermCfg(
+    func=mdp.self_collision_cost,
+    weight=-0.1,
+    params={
+      "sensor_name": calf2_ground_cfg.name,
+      "force_threshold": contact_force_threshold,
+    },
   )
 
   if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
@@ -108,7 +124,10 @@ def unitree_go2_rough_env_cfg(
 
   cfg.terminations["illegal_contact"] = TerminationTermCfg(
     func=mdp.illegal_contact,
-    params={"sensor_name": nonfoot_ground_cfg.name, "force_threshold": 10.0},
+    params={
+      "sensor_name": nonfoot_ground_cfg.name,
+      "force_threshold": contact_force_threshold,
+    },
   )
 
   # Apply play mode overrides.

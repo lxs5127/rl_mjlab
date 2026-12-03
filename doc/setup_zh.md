@@ -50,10 +50,10 @@ conda activate unitree_rl_mjlab
 
 ### 2.1 下载
 
-通过 Git 克隆仓库：
+将 `GITHUB_OWNER` 替换为 Go2 RL Mjlab 仓库所有者的 GitHub 用户名。
 
 ```bash
-git clone https://github.com/unitreerobotics/unitree_rl_mjlab.git
+git clone https://github.com/GITHUB_OWNER/go2_rl_mjlab.git
 ```
 
 ### 2.2 安装依赖
@@ -63,15 +63,17 @@ sudo apt install -y libyaml-cpp-dev libboost-all-dev libeigen3-dev libspdlog-dev
 ```
 
 `setup.py` 会自动读取固定版本清单 `requirements/runtime.txt`，
-进入 unitree_rl_mjlab 项目根目录并安装：
+进入项目根目录并安装：
 
 ```bash
-cd unitree_rl_mjlab
+cd go2_rl_mjlab
 pip install -e .
 ```
 
 本项目固定使用 `mjlab==1.6.0`、`mujoco==3.11.0`、`mujoco-warp==3.11.0`、
 `rsl-rl-lib==5.4.2`、`torch==2.9.1` 和 `torchvision==0.24.1`。
+W&B 固定为 `wandb==0.28.0`：RSL-RL 5.4.2 仍传入 `start_method`，
+该参数已在 W&B 0.29 中移除，使用更新版本会导致训练日志初始化失败。
 直接和间接运行依赖均使用 `==` 固定；Python 3.10–3.13 的差异通过环境标记选择对应的固定版本。
 推荐上面的 Python 3.11 环境。CPU/CUDA wheel 可以使用相同公开版本号的不同构建。
 上游发布新版不会使上述安装命令自动选择新版；固定版本不可用或依赖冲突时，安装会报错。
@@ -85,10 +87,6 @@ python -m pip check
 
 升级后，多 GPU 参数使用 `--gpu-ids '[0, 1]'`；元组参数同样使用 Python 语法，例如
 `--agent.actor.hidden-dims '(512, 256, 128)'`。
-
-G1 模仿任务现在使用仓库本地模型及其默认关节角；H2 速度任务使用 `H2_ACTION_SCALE`。
-这些修改会影响策略输入或动作含义，旧 checkpoint 应配合原训练配置验证；使用修正后的任务重新训练时，
-应同时更新部署策略及导出的动作缩放、默认关节角。
 
 ## 总结
 
