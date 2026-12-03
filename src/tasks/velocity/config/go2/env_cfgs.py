@@ -4,7 +4,7 @@ from dataclasses import replace
 
 from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
-from mjlab.managers import RewardTermCfg, TerminationTermCfg
+from mjlab.managers import RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from mjlab.managers.event_manager import EventTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg, RayCastSensorCfg
 from src.assets.robots import (
@@ -103,6 +103,34 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "edge_margin": 0.04,
     },
   )
+  cfg.rewards["stair_ascent_clearance"] = RewardTermCfg(
+    func=mdp.stair_swing_clearance_cost,
+    weight=-0.2,
+    params={
+      "sensor_name": stair_foot_contact_cfg.name,
+      "command_name": "twist",
+      "asset_cfg": SceneEntityCfg(
+        "robot", site_names=site_names, geom_names=geom_names, preserve_order=True
+      ),
+      "direction": "up",
+      "lookahead": 0.08,
+      "clearance_margin": 0.02,
+    },
+  )
+  cfg.rewards["stair_descent_calf_clearance"] = RewardTermCfg(
+    func=mdp.stair_swing_clearance_cost,
+    weight=-0.2,
+    params={
+      "sensor_name": stair_foot_contact_cfg.name,
+      "command_name": "twist",
+      "asset_cfg": SceneEntityCfg(
+        "robot", site_names=site_names, geom_names=calf2_geom_names, preserve_order=True
+      ),
+      "direction": "down",
+      "lookahead": 0.10,
+      "clearance_margin": 0.015,
+    },
+  )
 
   if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
     cfg.scene.terrain.terrain_generator.curriculum = True
@@ -197,6 +225,8 @@ def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.observations["critic"].terms["foot_height"].params.pop("sensor_name", None)
   cfg.rewards["foot_clearance"].params.pop("height_sensor_name", None)
   cfg.rewards.pop("stair_foot_edge")
+  cfg.rewards.pop("stair_ascent_clearance")
+  cfg.rewards.pop("stair_descent_calf_clearance")
 
   # Disable terrain curriculum (not present in play mode since rough clears all).
   cfg.curriculum.pop("terrain_levels", None)

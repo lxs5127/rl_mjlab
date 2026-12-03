@@ -9,8 +9,8 @@ from mjlab.managers.manager_base import ManagerTermBase
 from mjlab.managers.reward_manager import RewardTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import BuiltinSensor, ContactSensor
-from mjlab.terrains import BoxPyramidStairsTerrainCfg
-from mjlab.utils.lab_api.math import quat_apply_inverse
+from mjlab.terrains import BoxInvertedPyramidStairsTerrainCfg, BoxPyramidStairsTerrainCfg
+from mjlab.utils.lab_api.math import quat_apply, quat_apply_inverse
 from mjlab.utils.lab_api.string import (
   resolve_matching_names_values,
 )
@@ -253,17 +253,11 @@ def soft_landing(
   return cost
 
 
-class stair_foot_edge_cost(ManagerTermBase):
-  """Penalize new support contacts near the edges of pyramid stair treads."""
+class _PyramidStairs:
+  """World-space riser geometry for the generated curriculum tiles."""
 
-  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
-    super().__init__(env)
-    sensor: ContactSensor = env.scene[cfg.params["sensor_name"]]
-    self._was_supporting = torch.zeros(
-      (env.num_envs, len(sensor.primary_names)), dtype=torch.bool, device=env.device
-    )
-    self._edge_half_sizes: torch.Tensor | None = None
-
+  def __init__(self, env: ManagerBasedRlEnv):
+    self.edge_half_sizes: torch.Tensor | None = None
     terrain = env.scene.terrain
     generator = terrain.cfg.terrain_generator if terrain is not None else None
     # Only the curriculum layout has a known stair configuration for each column.
@@ -271,9 +265,8 @@ class stair_foot_edge_cost(ManagerTermBase):
       return
     origins = terrain.terrain_origins
     assert origins is not None
-    self._grid_shape = torch.tensor(origins.shape[:2], device=env.device)
-    self._tile_size = torch.tensor(generator.size, device=env.device)
-    self._has_elevation = origins[..., 2].abs() > 1e-6
+    self.grid_shape = torch.tensor(origins.shape[:2], device=env.device)
+    self.tile_size = torch.tensor(generator.size, device=env.device)
 
     edges_by_column: list[list[tuple[float, float]]] = []
     for subterrain in generator.sub_terrains.values():
@@ -290,16 +283,61 @@ class stair_foot_edge_cost(ManagerTermBase):
         ]
       edges_by_column.append(edges)
 
-    max_edges = max(map(len, edges_by_column), default=0)
+    edge_counts = [len(edges) for edges in edges_by_column]
+    max_edges = max(edge_counts, default=0)
     if max_edges:
-      self._edge_half_sizes = torch.full(
+      self.edge_half_sizes = torch.full(
         (len(edges_by_column), max_edges, 2), torch.inf, device=env.device
       )
       for column, edges in enumerate(edges_by_column):
         if edges:
-          self._edge_half_sizes[column, : len(edges)] = torch.tensor(
+          self.edge_half_sizes[column, : len(edges)] = torch.tensor(
             edges, device=env.device
           )
+      # The centre of each pyramid is one step per riser above or below z=0.
+      counts = torch.tensor(edge_counts, device=env.device)
+      self.inverted = torch.tensor(
+        [
+          isinstance(cfg, BoxInvertedPyramidStairsTerrainCfg)
+          for cfg in generator.sub_terrains.values()
+        ],
+        device=env.device,
+      )
+      self.step_heights = origins[..., 2].abs() / counts.clamp_min(1)
+      self.has_stairs = (counts > 0) & (origins[..., 2].abs() > 1e-6)
+      levels = torch.arange(max_edges, device=env.device)
+      upper_levels = torch.where(self.inverted[:, None], -levels, levels + 1)
+      self.upper_z = self.step_heights[..., None] * upper_levels
+
+  def locate(
+    self, xy: torch.Tensor
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    # A foot can reach a different tile from the one assigned at reset.
+    grid_xy = xy / self.tile_size + self.grid_shape / 2
+    tile = grid_xy.floor()
+    in_grid = ((tile >= 0) & (tile < self.grid_shape)).all(dim=-1)
+    row, col = tile.long().clamp_min(0).minimum(self.grid_shape - 1).unbind(dim=-1)
+    local_xy = (grid_xy - tile - 0.5) * self.tile_size
+    return local_xy, row, col, in_grid & self.has_stairs[row, col]
+
+
+def _box_signed_distance(delta: torch.Tensor) -> torch.Tensor:
+  """Combine signed distances to axis-aligned bounds into a signed distance."""
+  outside = torch.linalg.vector_norm(delta.clamp_min(0), dim=-1)
+  inside = delta.amax(dim=-1).clamp_max(0)
+  return outside + inside
+
+
+class stair_foot_edge_cost(ManagerTermBase):
+  """Penalize new support contacts near the edges of pyramid stair treads."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    sensor: ContactSensor = env.scene[cfg.params["sensor_name"]]
+    self._was_supporting = torch.zeros(
+      (env.num_envs, len(sensor.primary_names)), dtype=torch.bool, device=env.device
+    )
+    self._stairs = _PyramidStairs(env)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     self._was_supporting[slice(None) if env_ids is None else env_ids] = False
@@ -312,7 +350,8 @@ class stair_foot_edge_cost(ManagerTermBase):
     edge_margin: float,
     command_threshold: float = 0.1,
   ) -> torch.Tensor:
-    if self._edge_half_sizes is None:
+    edges = self._stairs.edge_half_sizes
+    if edges is None:
       return torch.zeros(env.num_envs, device=env.device)
 
     sensor: ContactSensor = env.scene[sensor_name]
@@ -325,26 +364,112 @@ class stair_foot_edge_cost(ManagerTermBase):
     touchdown = supporting & ~self._was_supporting
     self._was_supporting.copy_(supporting)
 
-    # Robots may cross tile boundaries. Find the tile under each contact in the grid.
-    grid_xy = data.pos[..., :2] / self._tile_size + self._grid_shape / 2
-    tile_xy = grid_xy.floor()
-    in_grid = ((tile_xy >= 0) & (tile_xy < self._grid_shape)).all(dim=-1)
-    row, col = tile_xy.long().clamp_min(0).minimum(self._grid_shape - 1).unbind(dim=-1)
-    local_xy = ((grid_xy - tile_xy - 0.5) * self._tile_size).abs()
-
-    delta = local_xy.unsqueeze(-2) - self._edge_half_sizes[col]
-    outside = torch.linalg.vector_norm(delta.clamp_min(0), dim=-1)
-    inside = delta.amax(dim=-1).clamp_max(0)
-    edge_distance = (outside + inside).abs().amin(dim=-1)
+    local_xy, _, col, on_stairs = self._stairs.locate(data.pos[..., :2])
+    delta = local_xy.abs().unsqueeze(-2) - edges[col]
+    edge_distance = _box_signed_distance(delta).abs().amin(dim=-1)
     penalty = (1.0 - edge_distance / edge_margin).clamp(0, 1)
-    stair_support = support & in_grid & self._has_elevation[row, col]
-    penalty = torch.where(stair_support, penalty, 0.0)
+    penalty = torch.where(support & on_stairs, penalty, 0.0)
     per_foot = penalty.unflatten(1, (-1, slots)).amax(dim=-1)
 
     command = env.command_manager.get_command(command_name)
     assert command is not None
     moving = torch.linalg.vector_norm(command[:, :2], dim=1) + command[:, 2].abs()
     return (per_foot * touchdown).sum(dim=-1) * (moving > command_threshold)
+
+
+class stair_swing_clearance_cost(ManagerTermBase):
+  """Measure swing clearance at a rising tread or beside a descending riser."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    if cfg.params["direction"] not in ("up", "down"):
+      raise ValueError("Stair swing direction must be 'up' or 'down'.")
+    if not (cfg.params["lookahead"] > 0 and cfg.params["clearance_margin"] > 0):
+      raise ValueError("Stair swing lookahead and clearance margin must be positive.")
+    self._stairs = _PyramidStairs(env)
+    sensor: ContactSensor = env.scene[cfg.params["sensor_name"]]
+    asset_cfg: SceneEntityCfg = cfg.params["asset_cfg"]
+    foot_geoms = [name.rsplit("/", 1)[-1] for name in sensor.primary_names]
+    self._contact_order = [
+      foot_geoms.index(f"{site}_foot_collision") for site in asset_cfg.site_names
+    ]
+    robot: Entity = env.scene[asset_cfg.name]
+    geom_ids = robot.indexing.geom_ids[asset_cfg.geom_ids].cpu().numpy()
+    sizes = env.sim.mj_model.geom_size[geom_ids]
+    self._radius = torch.as_tensor(sizes[:, 0], dtype=torch.float32, device=env.device)
+    self._half_length = torch.as_tensor(
+      sizes[:, 1], dtype=torch.float32, device=env.device
+    )
+    self._axis = torch.tensor([0.0, 0.0, 1.0], device=env.device)
+    self._axis_samples = torch.linspace(-1.0, 1.0, 5, device=env.device)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    direction: str,
+    lookahead: float,
+    clearance_margin: float,
+    command_threshold: float = 0.1,
+  ) -> torch.Tensor:
+    edges = self._stairs.edge_half_sizes
+    if edges is None:
+      return torch.zeros(env.num_envs, device=env.device)
+
+    robot: Entity = env.scene[asset_cfg.name]
+    command = env.command_manager.get_command(command_name)
+    assert command is not None
+    speed = torch.linalg.vector_norm(command[:, :2], dim=1)
+    x, y = (command[:, :2] / speed.clamp_min(1e-6).unsqueeze(1)).unbind(dim=1)
+    yaw = robot.data.heading_w
+    cos_yaw, sin_yaw = yaw.cos(), yaw.sin()
+    forward = torch.stack((cos_yaw * x - sin_yaw * y, sin_yaw * x + cos_yaw * y), dim=1)
+    preview = lookahead * forward[:, None, :]
+
+    sensor: ContactSensor = env.scene[sensor_name]
+    contacts = sensor.data
+    assert contacts.found is not None and contacts.normal is not None
+    support = (contacts.found > 0) & (contacts.normal[..., 2] < -0.5)
+    supporting = support.unflatten(1, (-1, sensor.cfg.num_slots)).any(dim=-1)
+    swing = ~supporting[:, self._contact_order]
+
+    foot = robot.data.site_pos_w[:, asset_cfg.site_ids]
+    local_xy, row, col, on_stairs = self._stairs.locate(foot[..., :2])
+    half_sizes = edges[col]
+    upper_z = self._stairs.upper_z[row, col]
+    # Positive side of the edge is the higher tread, including on inverted stairs.
+    sign = torch.where(self._stairs.inverted[col], 1.0, -1.0).unsqueeze(-1)
+    ahead = ((local_xy + preview).abs().unsqueeze(-2) - half_sizes).amax(dim=-1) * sign
+    if direction == "up":
+      here = (local_xy.abs().unsqueeze(-2) - half_sizes).amax(dim=-1) * sign
+      approaching = (here <= 0) & (ahead > 0)
+      foot_bottom = foot[..., 2] - self._radius
+      shortfall = upper_z + clearance_margin - foot_bottom.unsqueeze(-1)
+      # Ramp up toward the edge and cap the cost for large deficits.
+      cost = (shortfall / 0.06).clamp(0, 1) * (1 + here / lookahead).clamp(0, 1)
+    else:
+      behind_delta = (local_xy - preview).abs().unsqueeze(-2) - half_sizes
+      behind = behind_delta.amax(dim=-1) * sign
+      approaching = (behind > 0) & (ahead <= 0)
+      # Enclose the distal calf cylinder in a capsule sampled along its axis.
+      pose = robot.data.geom_pose_w[:, asset_cfg.geom_ids]
+      axis = quat_apply(pose[..., 3:7], self._axis.expand_as(pose[..., :3]))
+      length = self._half_length[:, None] * self._axis_samples
+      samples = pose[..., None, :3] + axis.unsqueeze(-2) * length[None, ..., None]
+      sample_xy = local_xy.unsqueeze(-2) + samples[..., :2] - foot[..., None, :2]
+      delta = sample_xy.abs().unsqueeze(-2) - half_sizes.unsqueeze(-3)
+      horizontal = -sign.unsqueeze(-2) * _box_signed_distance(delta)
+      lower_z = upper_z - self._stairs.step_heights[row, col].unsqueeze(-1)
+      z = samples[..., 2:3]
+      vertical = torch.maximum(z - upper_z.unsqueeze(-2), lower_z.unsqueeze(-2) - z)
+      riser_distance = _box_signed_distance(torch.stack((horizontal, vertical), dim=-1))
+      calf_gap = riser_distance.amin(dim=-2) - self._radius.view(1, -1, 1)
+      cost = (1 - calf_gap / clearance_margin).clamp(0, 1)
+
+    valid = (swing & on_stairs & (speed > command_threshold).unsqueeze(1)).unsqueeze(-1)
+    return torch.where(valid & approaching, cost, 0.0).amax(dim=-1).mean(dim=-1)
 
 
 class variable_posture:
