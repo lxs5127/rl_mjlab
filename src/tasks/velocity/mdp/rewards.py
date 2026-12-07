@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
@@ -253,6 +253,14 @@ def soft_landing(
   return cost
 
 
+class _StairTread(NamedTuple):
+  tile: torch.Tensor
+  level: torch.Tensor
+  height: torch.Tensor
+  edge_distance: torch.Tensor
+  valid: torch.Tensor
+
+
 class _PyramidStairs:
   """World-space riser geometry for the generated curriculum tiles."""
 
@@ -320,6 +328,21 @@ class _PyramidStairs:
     local_xy = (grid_xy - tile - 0.5) * self.tile_size
     return local_xy, row, col, in_grid & self.has_stairs[row, col]
 
+  def tread(self, xy: torch.Tensor) -> _StairTread:
+    assert self.edge_half_sizes is not None
+    local_xy, row, col, valid = self.locate(xy)
+    delta = local_xy.abs().unsqueeze(-2) - self.edge_half_sizes[col]
+    distance = _box_signed_distance(delta)
+    inside = (distance < 0) & distance.isfinite()
+    level = inside.sum(dim=-1) * torch.where(self.inverted[col], -1, 1)
+    return _StairTread(
+      tile=row * self.grid_shape[1] + col,
+      level=level,
+      height=level * self.step_heights[row, col],
+      edge_distance=distance.abs().amin(dim=-1),
+      valid=valid,
+    )
+
 
 def _box_signed_distance(delta: torch.Tensor) -> torch.Tensor:
   """Combine signed distances to axis-aligned bounds into a signed distance."""
@@ -329,7 +352,7 @@ def _box_signed_distance(delta: torch.Tensor) -> torch.Tensor:
 
 
 class stair_foot_edge_cost(ManagerTermBase):
-  """Penalize new support contacts near the edges of pyramid stair treads."""
+  """Penalize landing and supporting near the edges of pyramid stair treads."""
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
     super().__init__(env)
@@ -349,6 +372,7 @@ class stair_foot_edge_cost(ManagerTermBase):
     command_name: str,
     edge_margin: float,
     command_threshold: float = 0.1,
+    stance_time: float | None = None,
   ) -> torch.Tensor:
     edges = self._stairs.edge_half_sizes
     if edges is None:
@@ -374,7 +398,10 @@ class stair_foot_edge_cost(ManagerTermBase):
     command = env.command_manager.get_command(command_name)
     assert command is not None
     moving = torch.linalg.vector_norm(command[:, :2], dim=1) + command[:, 2].abs()
-    return (per_foot * touchdown).sum(dim=-1) * (moving > command_threshold)
+    # A full nominal stance at the edge adds one touchdown's worth of cost.
+    stance_weight = 0.0 if stance_time is None else env.step_dt / stance_time
+    cost = per_foot * (touchdown + stance_weight)
+    return cost.sum(dim=-1) * (moving > command_threshold)
 
 
 class stair_swing_clearance_cost(ManagerTermBase):
@@ -470,6 +497,172 @@ class stair_swing_clearance_cost(ManagerTermBase):
 
     valid = (swing & on_stairs & (speed > command_threshold).unsqueeze(1)).unsqueeze(-1)
     return torch.where(valid & approaching, cost, 0.0).amax(dim=-1).mean(dim=-1)
+
+
+class stair_foothold_reward(ManagerTermBase):
+  """Reward a supported landing on a reachable adjacent stair tread."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    params = cfg.params
+    if params["direction"] not in ("up", "down"):
+      raise ValueError("Stair foothold direction must be 'up' or 'down'.")
+    self._stairs = _PyramidStairs(env)
+    self._sensor: ContactSensor = env.scene[params["sensor_name"]]
+    asset_cfg: SceneEntityCfg = params["asset_cfg"]
+    self._robot: Entity = env.scene[asset_cfg.name]
+    self._hip_ids = asset_cfg.body_ids
+    foot_geoms = [name.rsplit("/", 1)[-1] for name in self._sensor.primary_names]
+    self._contact_order = [
+      foot_geoms.index(f"{site}_foot_collision") for site in asset_cfg.site_names
+    ]
+    foot_ids = self._robot.indexing.geom_ids[asset_cfg.geom_ids].cpu().numpy()
+    self._foot_radius = torch.as_tensor(
+      env.sim.mj_model.geom_size[foot_ids, 0], dtype=torch.float32, device=env.device
+    )
+    self._calf_sensor: ContactSensor | None = None
+    if calf_sensor_name := params.get("calf_sensor_name"):
+      self._calf_sensor = env.scene[calf_sensor_name]
+      calf_geoms = [name.rsplit("/", 1)[-1] for name in self._calf_sensor.primary_names]
+      self._calf_order = [
+        calf_geoms.index(f"{site}_calf2_collision") for site in asset_cfg.site_names
+      ]
+
+    shape = (env.num_envs, len(self._contact_order))
+    self._was_supporting = torch.zeros(shape, dtype=torch.bool, device=env.device)
+    self._target_valid = torch.zeros_like(self._was_supporting)
+    self._pending_landing = torch.zeros_like(self._was_supporting)
+    self._last_contact = torch.zeros((*shape, 3), device=env.device)
+    self._target = torch.zeros_like(self._last_contact)
+    self._target_tile = torch.zeros(shape, dtype=torch.long, device=env.device)
+    self._search_offsets = torch.linspace(-0.12, 0.12, 7, device=env.device)
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    ids = slice(None) if env_ids is None else env_ids
+    self._was_supporting[ids] = False
+    self._target_valid[ids] = False
+    self._pending_landing[ids] = False
+
+  def _plan(
+    self,
+    liftoff: torch.Tensor,
+    velocity_w: torch.Tensor,
+    direction: str,
+    edge_margin: float,
+    swing_time: float,
+    stance_time: float,
+    max_leg_reach: float,
+  ) -> None:
+    env_ids, feet = liftoff.nonzero(as_tuple=True)
+    if len(env_ids) == 0:
+      return
+    source_pos = self._last_contact[env_ids, feet]
+    source = self._stairs.tread(source_pos[:, :2])
+    velocity = velocity_w[env_ids]
+    forward = torch.nn.functional.normalize(velocity, dim=-1)
+    hip = self._robot.data.body_link_pos_w[:, self._hip_ids][env_ids, feet]
+    hip_xy = hip[:, :2] + velocity * swing_time
+    hip_z = hip[:, 2] + self._robot.data.root_link_lin_vel_w[env_ids, 2] * swing_time
+    # Place the nominal foot beneath the predicted hip at mid-stance.
+    nominal = hip_xy + velocity * (0.5 * stance_time)
+    offsets = self._search_offsets[None, :, None] * forward[:, None]
+    candidates = nominal[:, None] + offsets
+    tread = self._stairs.tread(candidates)
+    delta_z = tread.height + self._foot_radius[feet, None] - hip_z[:, None]
+    reach_sq = (candidates - hip_xy[:, None]).square().sum(dim=-1) + delta_z.square()
+    ahead = ((candidates - source_pos[:, None, :2]) * forward[:, None]).sum(dim=-1)
+    level_change = 1 if direction == "up" else -1
+    feasible = (
+      source.valid[:, None]
+      & tread.valid
+      & (tread.tile == source.tile[:, None])
+      & (tread.level == source.level[:, None] + level_change)
+      & (tread.edge_distance >= edge_margin)
+      & (reach_sq <= max_leg_reach**2)
+      & (ahead > 0)
+    )
+    best = torch.where(feasible, self._search_offsets.abs(), torch.inf).argmin(dim=-1)
+    rows = torch.arange(len(env_ids), device=env_ids.device)
+    self._target[env_ids, feet, :2] = candidates[rows, best]
+    self._target[env_ids, feet, 2] = tread.height[rows, best]
+    self._target_tile[env_ids, feet] = tread.tile[rows, best]
+    self._target_valid[env_ids, feet] = feasible[rows, best]
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    command_name: str,
+    asset_cfg: SceneEntityCfg,
+    direction: str,
+    edge_margin: float,
+    swing_time: float,
+    stance_time: float,
+    max_leg_reach: float,
+    landing_radius: float,
+    calf_sensor_name: str | None = None,
+    calf_force_threshold: float = 10.0,
+    command_threshold: float = 0.1,
+  ) -> torch.Tensor:
+    del sensor_name, asset_cfg, calf_sensor_name
+    if self._stairs.edge_half_sizes is None:
+      return torch.zeros(env.num_envs, device=env.device)
+
+    command = env.command_manager.get_command(command_name)
+    assert command is not None
+    yaw = self._robot.data.heading_w
+    x, y = command[:, :2].unbind(dim=-1)
+    cos_yaw, sin_yaw = yaw.cos(), yaw.sin()
+    velocity = torch.stack(
+      (cos_yaw * x - sin_yaw * y, sin_yaw * x + cos_yaw * y), dim=-1
+    )
+    moving = torch.linalg.vector_norm(velocity, dim=-1) > command_threshold
+    eligible = (moving & ~env.termination_manager.terminated)[:, None]
+    if self._calf_sensor is not None:
+      force = self._calf_sensor.data.force
+      assert force is not None
+      peak = torch.linalg.vector_norm(force, dim=-1).unflatten(
+        1, (-1, self._calf_sensor.cfg.num_slots)
+      ).amax(dim=-1)
+      eligible = eligible & (peak[:, self._calf_order] <= calf_force_threshold)
+    self._target_valid &= eligible
+
+    data = self._sensor.data
+    assert data.found is not None and data.normal is not None and data.pos is not None
+    slots = self._sensor.cfg.num_slots
+    support = (data.found > 0) & (data.normal[..., 2] < -0.5)
+    support = support.unflatten(1, (-1, slots))[:, self._contact_order]
+    supporting = support.any(dim=-1)
+    contacts = data.pos.unflatten(1, (-1, slots))[:, self._contact_order]
+    best = support.int().argmax(dim=-1)[..., None, None].expand(-1, -1, 1, 3)
+    contact = contacts.gather(2, best).squeeze(2)
+    liftoff = self._was_supporting & ~supporting & eligible
+    self._plan(
+      liftoff, velocity, direction, edge_margin, swing_time, stance_time, max_leg_reach
+    )
+
+    # Require two consecutive contacts on the target tread before paying once.
+    touchdown = supporting & ~self._was_supporting
+    observed = self._stairs.tread(contact[..., :2])
+    target_error_sq = (contact[..., :2] - self._target[..., :2]).square().sum(dim=-1)
+    on_target = (
+      supporting
+      & self._target_valid
+      & observed.valid
+      & (observed.tile == self._target_tile)
+      & (observed.edge_distance >= edge_margin)
+      & ((observed.height - self._target[..., 2]).abs() < 1e-5)
+      & ((contact[..., 2] - observed.height).abs() <= 0.025)
+      & (target_error_sq <= landing_radius**2)
+    )
+    reward = self._pending_landing & on_target
+    self._pending_landing.copy_(touchdown & on_target)
+    self._target_valid &= ~supporting | self._pending_landing
+    self._last_contact.copy_(
+      torch.where(supporting[..., None], contact, self._last_contact)
+    )
+    self._was_supporting.copy_(supporting)
+    return reward.sum(dim=-1).float()
 
 
 class variable_posture:

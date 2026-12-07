@@ -94,6 +94,8 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "force_threshold": contact_force_threshold,
     },
   )
+  gait = cfg.rewards["foot_gait"].params
+  stance_time = gait["period"] * gait["threshold"]
   cfg.rewards["stair_foot_edge"] = RewardTermCfg(
     func=mdp.stair_foot_edge_cost,
     weight=-0.5,
@@ -101,6 +103,7 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "sensor_name": stair_foot_contact_cfg.name,
       "command_name": "twist",
       "edge_margin": 0.04,
+      "stance_time": stance_time,
     },
   )
   cfg.rewards["stair_ascent_clearance"] = RewardTermCfg(
@@ -129,6 +132,37 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "direction": "down",
       "lookahead": 0.10,
       "clearance_margin": 0.015,
+    },
+  )
+  ascent_foothold = RewardTermCfg(
+    func=mdp.stair_foothold_reward,
+    weight=0.2,
+    params={
+      "sensor_name": stair_foot_contact_cfg.name,
+      "command_name": "twist",
+      "asset_cfg": SceneEntityCfg(
+        "robot",
+        body_names=tuple(f"{foot}_thigh" for foot in foot_names),
+        site_names=site_names,
+        geom_names=geom_names,
+        preserve_order=True,
+      ),
+      "direction": "up",
+      "edge_margin": cfg.rewards["stair_foot_edge"].params["edge_margin"],
+      "swing_time": gait["period"] - stance_time,
+      "stance_time": stance_time,
+      "max_leg_reach": 0.39,
+      "landing_radius": 0.10,
+    },
+  )
+  cfg.rewards["stair_ascent_foothold"] = ascent_foothold
+  cfg.rewards["stair_descent_foothold"] = replace(
+    ascent_foothold,
+    params={
+      **ascent_foothold.params,
+      "direction": "down",
+      "calf_sensor_name": calf2_ground_cfg.name,
+      "calf_force_threshold": contact_force_threshold,
     },
   )
 
@@ -183,7 +217,12 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
     cfg.observations["actor"].enable_corruption = False
     cfg.events.pop("push_robot", None)
+    cfg.events.pop("record_velocity_curriculum", None)
     cfg.curriculum = {}
+    twist_cmd = cfg.commands["twist"]
+    assert isinstance(twist_cmd, UniformVelocityCommandCfg)
+    twist_cmd.ranges.lin_vel_x = (-1.0, 2.0)
+    twist_cmd.ranges.lin_vel_y = (-1.0, 1.0)
     cfg.events["randomize_terrain"] = EventTermCfg(
       func=envs_mdp.randomize_terrain,
       mode="reset",
@@ -227,6 +266,8 @@ def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.rewards.pop("stair_foot_edge")
   cfg.rewards.pop("stair_ascent_clearance")
   cfg.rewards.pop("stair_descent_calf_clearance")
+  cfg.rewards.pop("stair_ascent_foothold")
+  cfg.rewards.pop("stair_descent_foothold")
 
   # Disable terrain curriculum (not present in play mode since rough clears all).
   cfg.curriculum.pop("terrain_levels", None)

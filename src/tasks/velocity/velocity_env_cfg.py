@@ -221,8 +221,9 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
       heading_control_stiffness=0.5,
       debug_vis=True,
       ranges=UniformVelocityCommandCfg.Ranges(
-        lin_vel_x=(-1.0, 2.0),
-        lin_vel_y=(-1.0, 1.0),
+        # The curriculum expands training from this initial range.
+        lin_vel_x=(-0.5, 1.0),
+        lin_vel_y=(-0.5, 0.5),
         ang_vel_z=(-1.0, 1.0),
         heading=(-math.pi, math.pi),
       ),
@@ -234,6 +235,11 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
   ##
 
   events = {
+    "record_velocity_curriculum": EventTermCfg(
+      func=mdp.record_velocity_curriculum_step,
+      mode="step",
+      params={"curriculum_name": "command_vel"},
+    ),
     "reset_base": EventTermCfg(
       func=mdp.reset_root_state_uniform,
       mode="reset",
@@ -420,24 +426,20 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
   ##
 
   curriculum = {
+    "command_vel": CurriculumTermCfg(
+      func=mdp.ForwardVelocityCurriculum,
+      params={
+        "command_name": "twist",
+        "max_forward_speed": 2.0,
+        "speed_increment": 0.1,
+        "straight_command_fraction": 0.4,
+        "update_interval_steps": 12000,
+        "min_episodes": 32,
+      },
+    ),
     "terrain_levels": CurriculumTermCfg(
       func=mdp.terrain_levels_vel,
       params={"command_name": "twist"},
-    ),
-    "command_vel": CurriculumTermCfg(
-      func=mdp.commands_vel,
-      params={
-        "command_name": "twist",
-        "velocity_stages": [
-          {
-            "step": 0,
-            "lin_vel_x": (-0.5, 1.0),
-            "lin_vel_y": (-0.5, 0.5),
-            "ang_vel_z": (-1.0, 1.0),
-          },
-          {"step": 10000 * 24, "lin_vel_x": (-1.0, 2.0), "lin_vel_y": (-1.0, 1.0)},
-        ],
-      },
     ),
   }
 
