@@ -465,7 +465,7 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
             }.items()
           },
         ),
-        max_init_terrain_level=5,
+        max_init_terrain_level=2,
       ),
       sensors=(terrain_scan,),
       num_envs=1,
