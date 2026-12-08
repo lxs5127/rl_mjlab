@@ -27,19 +27,26 @@ def track_linear_velocity(
   std: float,
   command_name: str,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  z_error_weight: float = 2.0,
 ) -> torch.Tensor:
-  """Reward for tracking the commanded base linear velocity.
-
-  The commanded z velocity is assumed to be zero.
-  """
+  """Track body-frame XY commands with an optional penalty for nonzero Z velocity."""
   asset: Entity = env.scene[asset_cfg.name]
   command = env.command_manager.get_command(command_name)
   assert command is not None, f"Command '{command_name}' not found."
   actual = asset.data.root_link_lin_vel_b
   xy_error = torch.sum(torch.square(command[:, :2] - actual[:, :2]), dim=1)
   z_error = torch.square(actual[:, 2])
-  lin_vel_error = xy_error + (2 * z_error)
+  lin_vel_error = xy_error + z_error_weight * z_error
   return torch.exp(-lin_vel_error / std**2)
+
+
+def lin_vel_z_l2(
+  env: ManagerBasedRlEnv,
+  asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+) -> torch.Tensor:
+  """Penalize the base velocity along the body's Z axis."""
+  asset: Entity = env.scene[asset_cfg.name]
+  return asset.data.root_link_lin_vel_b[:, 2].square()
 
 
 def track_angular_velocity(
@@ -251,6 +258,42 @@ def soft_landing(
       active = (total_command > command_threshold).float()
       cost = cost * active
   return cost
+
+
+class base_height_over_support(ManagerTermBase):
+  """Reward a preferred base height above the feet currently bearing weight."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    asset_cfg: SceneEntityCfg = cfg.params["asset_cfg"]
+    self._robot: Entity = env.scene[asset_cfg.name]
+    self._sensor: ContactSensor = env.scene[cfg.params["sensor_name"]]
+    if self._sensor.cfg.reduce != "netforce":
+      raise ValueError("Base height support sensor must report net force per foot.")
+    self._site_ids = asset_cfg.site_ids
+    foot_geoms = [name.rsplit("/", 1)[-1] for name in self._sensor.primary_names]
+    self._contact_order = [
+      foot_geoms.index(f"{site}_foot_collision") for site in asset_cfg.site_names
+    ]
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    sensor_name: str,
+    asset_cfg: SceneEntityCfg,
+    target_height: float,
+    support_force_threshold: float,
+  ) -> torch.Tensor:
+    del env, sensor_name, asset_cfg
+    force = self._sensor.data.force
+    assert force is not None
+    supporting = force[:, self._contact_order, 2].abs() > support_force_threshold
+    count = supporting.sum(dim=-1)
+    foot_z = self._robot.data.site_pos_w[:, self._site_ids, 2]
+    support_z = torch.where(supporting, foot_z, 0.0).sum(dim=-1) / count.clamp_min(1)
+    base_height = self._robot.data.root_link_pos_w[:, 2] - support_z
+    height_error = (base_height - target_height).abs()
+    return torch.where(count > 0, torch.exp(-10.0 * height_error), 0.0)
 
 
 class _StairTread(NamedTuple):

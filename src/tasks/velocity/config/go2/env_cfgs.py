@@ -86,6 +86,18 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     nonfoot_ground_cfg,
     calf2_ground_cfg,
   )
+  cfg.rewards["track_linear_velocity"].params["z_error_weight"] = 0.0
+  cfg.rewards["lin_vel_z"] = RewardTermCfg(func=mdp.lin_vel_z_l2, weight=-1.0)
+  cfg.rewards["base_height"] = RewardTermCfg(
+    func=mdp.base_height_over_support,
+    weight=0.2,
+    params={
+      "sensor_name": feet_ground_cfg.name,
+      "asset_cfg": SceneEntityCfg("robot", site_names=site_names, preserve_order=True),
+      "target_height": 0.27,
+      "support_force_threshold": 1.0,
+    },
+  )
   cfg.rewards["calf2_collision"] = RewardTermCfg(
     func=mdp.self_collision_cost,
     weight=-0.1,
@@ -273,6 +285,9 @@ def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   del cfg.observations["critic"].terms["height_scan"]
   cfg.observations["critic"].terms["foot_height"].params.pop("sensor_name", None)
   cfg.rewards["foot_clearance"].params.pop("height_sensor_name", None)
+  cfg.rewards["track_linear_velocity"].params.pop("z_error_weight")
+  cfg.rewards.pop("lin_vel_z")
+  cfg.rewards.pop("base_height")
   cfg.rewards.pop("stair_foot_edge")
   cfg.rewards.pop("stair_ascent_clearance")
   cfg.rewards.pop("stair_descent_calf_clearance")
