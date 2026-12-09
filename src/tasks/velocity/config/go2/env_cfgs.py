@@ -137,7 +137,7 @@ def unitree_go2_rough_env_cfg(
         "robot", site_names=site_names, geom_names=geom_names, preserve_order=True
       ),
       "direction": "up",
-      "lookahead": 0.08,
+      "lookahead": 0.12,
       "clearance_margin": 0.02,
     },
   )
@@ -176,7 +176,10 @@ def unitree_go2_rough_env_cfg(
       "landing_radius": 0.10,
     },
   )
-  cfg.rewards["stair_ascent_foothold"] = ascent_foothold
+  cfg.rewards["stair_ascent_foothold"] = replace(
+    ascent_foothold,
+    params={**ascent_foothold.params, "double_step_max_height": 0.20},
+  )
   cfg.rewards["stair_descent_foothold"] = replace(
     ascent_foothold,
     params={
@@ -189,6 +192,7 @@ def unitree_go2_rough_env_cfg(
       "support_steps": 4,
       "support_sensor_name": feet_ground_cfg.name,
       "min_support_force": 15.0,
+      "support_slip_scale": 0.02,
     },
   )
 

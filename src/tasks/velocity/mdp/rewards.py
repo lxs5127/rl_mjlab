@@ -576,7 +576,7 @@ class stair_swing_clearance_cost(ManagerTermBase):
 
 
 class stair_foothold_reward(ManagerTermBase):
-  """Reward a supported landing on a reachable adjacent stair tread."""
+  """Reward supported landings on reachable stair treads."""
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
     super().__init__(env)
@@ -623,9 +623,19 @@ class stair_foothold_reward(ManagerTermBase):
     self._target_valid = torch.zeros_like(self._was_supporting)
     self._pending_landing = torch.zeros_like(self._was_supporting)
     self._support_count = torch.zeros(shape, dtype=torch.long, device=env.device)
+    self._previous_support_xy: torch.Tensor | None = None
+    self._support_travel: torch.Tensor | None = None
+    if params.get("support_slip_scale", 0.0) > 0.0:
+      self._previous_support_xy = torch.zeros((*shape, 2), device=env.device)
+      self._support_travel = torch.zeros(shape, device=env.device)
     self._last_contact = torch.zeros((*shape, 3), device=env.device)
     self._target = torch.zeros_like(self._last_contact)
     self._target_tile = torch.zeros(shape, dtype=torch.long, device=env.device)
+    self._double_step_target: torch.Tensor | None = None
+    self._double_step_valid: torch.Tensor | None = None
+    if params.get("double_step_max_height", 0.0) > 0.0:
+      self._double_step_target = torch.zeros_like(self._target)
+      self._double_step_valid = torch.zeros_like(self._target_valid)
     self._liftoff_tile = torch.full_like(self._target_tile, -1)
     self._liftoff_level = torch.zeros_like(self._target_tile)
     self._search_offsets = torch.linspace(-0.12, 0.12, 7, device=env.device)
@@ -634,8 +644,12 @@ class stair_foothold_reward(ManagerTermBase):
     ids = slice(None) if env_ids is None else env_ids
     self._was_supporting[ids] = False
     self._target_valid[ids] = False
+    if self._double_step_valid is not None:
+      self._double_step_valid[ids] = False
     self._pending_landing[ids] = False
     self._support_count[ids] = 0
+    if self._support_travel is not None:
+      self._support_travel[ids] = 0.0
     self._liftoff_tile[ids] = -1
 
   def _plan(
@@ -647,6 +661,7 @@ class stair_foothold_reward(ManagerTermBase):
     swing_time: float,
     stance_time: float,
     max_leg_reach: float,
+    double_step_max_height: float = 0.0,
   ) -> None:
     env_ids, feet = liftoff.nonzero(as_tuple=True)
     if len(env_ids) == 0:
@@ -669,22 +684,33 @@ class stair_foothold_reward(ManagerTermBase):
     delta_z = tread.height + self._foot_radius[feet, None] - hip_z[:, None]
     reach_sq = (candidates - hip_xy[:, None]).square().sum(dim=-1) + delta_z.square()
     ahead = ((candidates - source_pos[:, None, :2]) * forward[:, None]).sum(dim=-1)
-    level_change = 1 if direction == "up" else -1
     feasible = (
       source.valid[:, None]
       & tread.valid
       & (tread.tile == source.tile[:, None])
-      & (tread.level == source.level[:, None] + level_change)
       & (tread.edge_distance >= edge_margin)
       & (reach_sq <= max_leg_reach**2)
       & (ahead > 0)
     )
-    best = torch.where(feasible, self._search_offsets.abs(), torch.inf).argmin(dim=-1)
+    level_change = 1 if direction == "up" else -1
+    level_delta = tread.level - source.level[:, None]
+    adjacent = feasible & (level_delta == level_change)
+    distances = self._search_offsets.abs()
+    best = torch.where(adjacent, distances, torch.inf).argmin(dim=-1)
     rows = torch.arange(len(env_ids), device=env_ids.device)
     self._target[env_ids, feet, :2] = candidates[rows, best]
     self._target[env_ids, feet, 2] = tread.height[rows, best]
-    self._target_tile[env_ids, feet] = tread.tile[rows, best]
-    self._target_valid[env_ids, feet] = feasible[rows, best]
+    self._target_tile[env_ids, feet] = source.tile
+    self._target_valid[env_ids, feet] = adjacent[rows, best]
+
+    if self._double_step_valid is not None:
+      assert self._double_step_target is not None
+      rise = tread.height - source.height[:, None]
+      double_step = feasible & (level_delta == 2) & (rise <= 2 * double_step_max_height + 1e-6)
+      best = torch.where(double_step, distances, torch.inf).argmin(dim=-1)
+      self._double_step_target[env_ids, feet, :2] = candidates[rows, best]
+      self._double_step_target[env_ids, feet, 2] = tread.height[rows, best]
+      self._double_step_valid[env_ids, feet] = double_step[rows, best]
 
   def _descent_approach_cost(
     self,
@@ -727,6 +753,8 @@ class stair_foothold_reward(ManagerTermBase):
     support_steps: int = 2,
     support_sensor_name: str | None = None,
     min_support_force: float = 0.0,
+    support_slip_scale: float = 0.0,
+    double_step_max_height: float = 0.0,
   ) -> torch.Tensor:
     del sensor_name, asset_cfg, calf_sensor_name, support_sensor_name
     if self._stairs.edge_half_sizes is None:
@@ -774,26 +802,44 @@ class stair_foothold_reward(ManagerTermBase):
       swing_time,
       stance_time,
       max_leg_reach,
+      double_step_max_height,
     )
 
     touchdown = supporting & ~self._was_supporting
-    if approach_height > 0.0:
+    if approach_height > 0.0 or self._support_travel is not None:
       foot = self._robot.data.site_pos_w[:, self._site_ids]
       tread_xy = torch.where(supporting[..., None], contact[..., :2], foot[..., :2])
     else:
       tread_xy = contact[..., :2]
     observed = self._stairs.tread(tread_xy)
-    target_error_sq = (contact[..., :2] - self._target[..., :2]).square().sum(dim=-1)
-    on_target = (
+    safe_support = (
       supporting
-      & self._target_valid
       & observed.valid
       & (observed.tile == self._target_tile)
       & (observed.edge_distance >= edge_margin)
-      & ((observed.height - self._target[..., 2]).abs() < 1e-5)
       & ((contact[..., 2] - observed.height).abs() <= 0.025)
+    )
+    target_error_sq = (contact[..., :2] - self._target[..., :2]).square().sum(dim=-1)
+    on_target = (
+      safe_support
+      & self._target_valid
+      & ((observed.height - self._target[..., 2]).abs() < 1e-5)
       & (target_error_sq <= landing_radius**2)
     )
+    if self._double_step_valid is not None:
+      assert self._double_step_target is not None
+      # A higher landing only counts if the foot clears the risers during swing.
+      side_contact = (data.found > 0) & (data.normal[..., 2] >= -0.5)
+      side_contact = side_contact.unflatten(1, (-1, slots))[:, self._contact_order]
+      self._double_step_valid &= eligible & ~side_contact.any(dim=-1)
+      xy_error = contact[..., :2] - self._double_step_target[..., :2]
+      on_double_step = (
+        safe_support
+        & self._double_step_valid
+        & ((observed.height - self._double_step_target[..., 2]).abs() < 1e-5)
+        & (xy_error.square().sum(dim=-1) <= landing_radius**2)
+      )
+      on_target |= on_double_step
     # After touchdown, confirm consecutive loaded contacts on the target tread.
     confirming = on_target & (touchdown | self._pending_landing)
     loaded = confirming
@@ -801,15 +847,38 @@ class stair_foothold_reward(ManagerTermBase):
       force = self._support_sensor.data.force
       assert force is not None
       loaded = loaded & (force[:, self._support_order, 2].abs() >= min_support_force)
+    if self._support_travel is not None:
+      assert self._previous_support_xy is not None
+      foot_xy = foot[..., :2]
+      step_travel = torch.linalg.vector_norm(foot_xy - self._previous_support_xy, dim=-1)
+      # Start measuring at the first loaded frame of each confirmation window.
+      continuing = loaded & (self._support_count > 0)
+      self._support_travel.add_(step_travel).masked_fill_(~continuing, 0.0)
+      self._previous_support_xy.copy_(foot_xy)
     self._support_count.add_(1).masked_fill_(~loaded, 0)
     reward = self._support_count == support_steps
     self._pending_landing.copy_(confirming & ~reward)
     self._target_valid &= ~supporting | self._pending_landing
+    if self._double_step_valid is not None:
+      # Keep the chosen tread fixed during support confirmation.
+      self._target_valid &= ~supporting | ~on_double_step
+      self._double_step_valid &= ~supporting | (self._pending_landing & on_double_step)
+      env.extras["log"]["Metrics/stair_ascent/double_step_landings"] = (
+        (reward & on_double_step).sum(dim=-1).float().mean()
+      )
     self._last_contact.copy_(
       torch.where(supporting[..., None], contact, self._last_contact)
     )
     self._was_supporting.copy_(supporting)
     landings = reward.sum(dim=-1).float()
+    landing_score = landings
+    if self._support_travel is not None:
+      quality = torch.exp(-torch.square(self._support_travel / support_slip_scale))
+      landing_score = (reward * quality).sum(dim=-1)
+      confirmed_travel = (reward * self._support_travel).sum()
+      env.extras["log"]["Metrics/stair_descent/landing_slip_mean"] = (
+        confirmed_travel / landings.sum().clamp_min(1.0)
+      )
     if approach_height > 0.0:
       swing_delta = foot[..., :2] - self._last_contact[..., :2]
       swing_progress = (swing_delta * velocity[:, None]).sum(dim=-1)
@@ -822,8 +891,8 @@ class stair_foothold_reward(ManagerTermBase):
       ).sum(dim=-1)
       env.extras["log"]["Metrics/stair_descent/approach_cost"] = approach_cost.mean()
       env.extras["log"]["Metrics/stair_descent/stable_landings"] = landings.mean()
-      return landings - approach_cost
-    return landings
+      return landing_score - approach_cost
+    return landing_score
 
 
 class variable_posture:
