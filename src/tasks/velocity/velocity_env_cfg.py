@@ -458,10 +458,9 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
             name: replace(ROUGH_TERRAINS_CFG.sub_terrains[name], proportion=proportion)
             for name, proportion in {
               "flat": 0.10,
-              "pyramid_stairs": 0.35,
-              "pyramid_stairs_inv": 0.35,
+              "pyramid_stairs": 0.40,
+              "pyramid_stairs_inv": 0.40,
               "wave_terrain": 0.10,
-              "random_rough": 0.10,
             }.items()
           },
         ),

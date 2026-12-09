@@ -90,7 +90,7 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.rewards["lin_vel_z"] = RewardTermCfg(func=mdp.lin_vel_z_l2, weight=-1.0)
   cfg.rewards["base_height"] = RewardTermCfg(
     func=mdp.base_height_over_support,
-    weight=0.2,
+    weight=0.0,
     params={
       "sensor_name": feet_ground_cfg.name,
       "asset_cfg": SceneEntityCfg("robot", site_names=site_names, preserve_order=True),
