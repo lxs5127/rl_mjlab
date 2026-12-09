@@ -18,8 +18,10 @@ from src.tasks.velocity.velocity_env_cfg import (
 )
 
 
-def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
-  """Create Unitree GO2 rough terrain velocity configuration."""
+def unitree_go2_rough_env_cfg(
+  play: bool = False, *, flat_pretrain: bool = False
+) -> ManagerBasedRlEnvCfg:
+  """Create the rough task or its observation-compatible flat pretraining task."""
   cfg = make_velocity_env_cfg()
 
   cfg.sim.mujoco.ccd_iterations = 50
@@ -87,6 +89,10 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     calf2_ground_cfg,
   )
   cfg.rewards["track_linear_velocity"].params["z_error_weight"] = 0.0
+  if not flat_pretrain:
+    cfg.rewards["track_linear_velocity"].weight = 1.5
+    cfg.rewards["body_orientation_l2"].params["roll_only"] = True
+    cfg.rewards["pose"].weight = 0.6
   cfg.rewards["lin_vel_z"] = RewardTermCfg(func=mdp.lin_vel_z_l2, weight=-1.0)
   cfg.rewards["base_height"] = RewardTermCfg(
     func=mdp.base_height_over_support,
@@ -106,7 +112,10 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       "force_threshold": contact_force_threshold,
     },
   )
-  gait = cfg.rewards["foot_gait"].params
+  gait_reward = cfg.rewards["foot_gait"]
+  gait_reward.func = mdp.stair_scaled_feet_gait
+  gait = gait_reward.params
+  gait["stair_scale"] = 0.4  # Effective weight 0.2 on stairs and 0.5 elsewhere.
   stance_time = gait["period"] * gait["threshold"]
   cfg.rewards["stair_foot_edge"] = RewardTermCfg(
     func=mdp.stair_foot_edge_cost,
@@ -190,6 +199,17 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
       generator.sub_terrains[name] = replace(
         generator.sub_terrains[name], step_height_range=(0.0, 0.20)
       )
+    if flat_pretrain:
+      generator.sub_terrains = {
+        "flat": replace(generator.sub_terrains["flat"], proportion=1.0),
+      }
+    elif not play:
+      # MJLab reserves a spawn for every configured terrain column.
+      generator.sub_terrains = {
+        name: terrain
+        for name, terrain in generator.sub_terrains.items()
+        if terrain.proportion > 0.0
+      }
 
   cfg.viewer.body_name = "base_link"
   cfg.viewer.distance = 1.5
@@ -263,7 +283,7 @@ def unitree_go2_rough_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
 
 def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   """Create Unitree GO2 flat terrain velocity configuration."""
-  cfg = unitree_go2_rough_env_cfg(play=play)
+  cfg = unitree_go2_rough_env_cfg(play=play, flat_pretrain=True)
 
   cfg.sim.njmax = 300
   cfg.sim.mujoco.ccd_iterations = 50

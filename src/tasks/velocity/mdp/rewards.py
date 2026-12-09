@@ -72,8 +72,9 @@ def track_angular_velocity(
 def body_orientation_l2(
   env: ManagerBasedRlEnv,
   asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+  roll_only: bool = False,
 ) -> torch.Tensor:
-  """Reward flat base orientation (robot being upright).
+  """Penalize body tilt, optionally keeping only the roll component.
 
   If asset_cfg has body_ids specified, computes the projected gravity
   for that specific body. Otherwise, uses the root link projected gravity.
@@ -86,11 +87,15 @@ def body_orientation_l2(
       -1, body_quat_w.shape[1], -1
     )
     projected_gravity_b = quat_apply_inverse(body_quat_w, gravity_w)
-    xy_squared = projected_gravity_b[..., :2].square().sum(dim=-1).mean(dim=-1)
   else:
-    # Use root link projected gravity.
-    xy_squared = torch.sum(torch.square(asset.data.projected_gravity_b[:, :2]), dim=1)
-  return xy_squared
+    projected_gravity_b = asset.data.projected_gravity_b[:, None, :]
+
+  if roll_only:
+    # Normalize the YZ projection to remove the pitch component from sin²(roll).
+    gravity_yz_squared = projected_gravity_b[..., 1:].square()
+    yz_norm_squared = gravity_yz_squared.sum(dim=-1).clamp_min(1e-8)
+    return (gravity_yz_squared[..., 0] / yz_norm_squared).mean(dim=-1)
+  return projected_gravity_b[..., :2].square().sum(dim=-1).mean(dim=-1)
 
 
 def self_collision_cost(
@@ -392,6 +397,34 @@ def _box_signed_distance(delta: torch.Tensor) -> torch.Tensor:
   outside = torch.linalg.vector_norm(delta.clamp_min(0), dim=-1)
   inside = delta.amax(dim=-1).clamp_max(0)
   return outside + inside
+
+
+class stair_scaled_feet_gait(ManagerTermBase):
+  """Reduce the fixed contact timing reward on stair tiles."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    self._stairs = _PyramidStairs(env)
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    period: float,
+    offset: list[float],
+    threshold: float,
+    command_threshold: float,
+    command_name: str,
+    sensor_name: str,
+    stair_scale: float,
+  ) -> torch.Tensor:
+    reward = feet_gait(
+      env, period, offset, threshold, command_threshold, command_name, sensor_name
+    )
+    if self._stairs.edge_half_sizes is None:
+      return reward
+    base_xy = env.scene["robot"].data.root_link_pos_w[:, :2]
+    _, _, _, on_stairs = self._stairs.locate(base_xy)
+    return torch.where(on_stairs, stair_scale * reward, reward)
 
 
 class stair_foot_edge_cost(ManagerTermBase):

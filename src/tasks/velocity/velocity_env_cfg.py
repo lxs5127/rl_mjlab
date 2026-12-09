@@ -453,7 +453,7 @@ def make_velocity_env_cfg() -> ManagerBasedRlEnvCfg:
         terrain_type="generator",
         terrain_generator=replace(
           ROUGH_TERRAINS_CFG,
-          # Assign 70% of environments to stairs and split the rest equally.
+          # Assign 80% of environments to stairs and split the rest equally.
           sub_terrains={
             name: replace(ROUGH_TERRAINS_CFG.sub_terrains[name], proportion=proportion)
             for name, proportion in {
