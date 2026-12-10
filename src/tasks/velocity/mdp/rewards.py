@@ -639,6 +639,21 @@ class stair_foothold_reward(ManagerTermBase):
     self._liftoff_tile = torch.full_like(self._target_tile, -1)
     self._liftoff_level = torch.zeros_like(self._target_tile)
     self._search_offsets = torch.linspace(-0.12, 0.12, 7, device=env.device)
+    self._handoff_steps: torch.Tensor | None = None
+    self._rear_support_steps: torch.Tensor | None = None
+    self._front_load_steps: torch.Tensor | None = None
+    if params.get("rear_support_scale", 0.0) > 0.0:
+      if params["direction"] != "down" or self._support_sensor is None:
+        raise ValueError("Rear support requires descent and a support force sensor.")
+      site_names = list(asset_cfg.site_names)
+      self._front_feet = [site_names.index(name) for name in ("FR", "FL")]
+      self._rear_feet = [site_names.index(name) for name in ("RR", "RL")]
+      handoff_shape = (env.num_envs, len(self._front_feet))
+      self._handoff_steps = torch.zeros(
+        handoff_shape, dtype=torch.long, device=env.device
+      )
+      self._rear_support_steps = torch.zeros_like(self._handoff_steps)
+      self._front_load_steps = torch.zeros_like(self._handoff_steps)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     ids = slice(None) if env_ids is None else env_ids
@@ -651,6 +666,11 @@ class stair_foothold_reward(ManagerTermBase):
     if self._support_travel is not None:
       self._support_travel[ids] = 0.0
     self._liftoff_tile[ids] = -1
+    if self._handoff_steps is not None:
+      assert self._rear_support_steps is not None and self._front_load_steps is not None
+      self._handoff_steps[ids] = 0
+      self._rear_support_steps[ids] = 0
+      self._front_load_steps[ids] = 0
 
   def _plan(
     self,
@@ -733,6 +753,49 @@ class stair_foothold_reward(ManagerTermBase):
     excess_speed = (downward_speed - max_touchdown_speed).clamp(0, 1)
     return torch.where(approaching, proximity * excess_speed.square(), 0.0)
 
+  def _descent_rear_support_score(
+    self,
+    tread: _StairTread,
+    supporting: torch.Tensor,
+    eligible: torch.Tensor,
+    safe_tread_contact: torch.Tensor,
+    has_support_force: torch.Tensor,
+    support_steps: int,
+  ) -> torch.Tensor:
+    """Credit rear support while a front foot reaches and loads the lower tread."""
+    assert self._handoff_steps is not None and self._rear_support_steps is not None
+    assert self._front_load_steps is not None
+    front, rear = self._front_feet, self._rear_feet
+    front_tile = self._liftoff_tile[:, front]
+    lower_level = self._liftoff_level[:, front] - 1
+    over_lower_tread = (
+      eligible[:, front]
+      & tread.valid[:, front]
+      & (tread.tile[:, front] == front_tile)
+      & (tread.level[:, front] == lower_level)
+    )
+    approaching = over_lower_tread & ~supporting[:, front]
+    settling = over_lower_tread & safe_tread_contact[:, front]
+    handoff = approaching | (settling & (self._handoff_steps > 0))
+    rear_support = (
+      safe_tread_contact[:, None, rear]
+      & eligible[:, None, rear]
+      & has_support_force[:, None, rear]
+      & (tread.tile[:, None, rear] == front_tile[..., None])
+      & (tread.level[:, None, rear] >= lower_level[..., None])
+    ).any(dim=-1)
+
+    self._handoff_steps.add_(1).masked_fill_(~handoff, 0)
+    self._rear_support_steps.add_(rear_support).masked_fill_(~handoff, 0)
+    front_loaded = settling & has_support_force[:, front]
+    self._front_load_steps.add_(1).masked_fill_(~front_loaded, 0)
+    support_fraction = self._rear_support_steps / self._handoff_steps.clamp_min(1)
+    # Pay once after the front foot takes weight so delaying contact earns nothing.
+    confirmed = self._front_load_steps == support_steps
+    self._handoff_steps.masked_fill_(confirmed, 0)
+    self._rear_support_steps.masked_fill_(confirmed, 0)
+    return (confirmed * support_fraction).sum(dim=-1)
+
   def __call__(
     self,
     env: ManagerBasedRlEnv,
@@ -755,6 +818,7 @@ class stair_foothold_reward(ManagerTermBase):
     min_support_force: float = 0.0,
     support_slip_scale: float = 0.0,
     double_step_max_height: float = 0.0,
+    rear_support_scale: float = 0.0,
   ) -> torch.Tensor:
     del sensor_name, asset_cfg, calf_sensor_name, support_sensor_name
     if self._stairs.edge_half_sizes is None:
@@ -812,13 +876,13 @@ class stair_foothold_reward(ManagerTermBase):
     else:
       tread_xy = contact[..., :2]
     observed = self._stairs.tread(tread_xy)
-    safe_support = (
+    safe_tread_contact = (
       supporting
       & observed.valid
-      & (observed.tile == self._target_tile)
       & (observed.edge_distance >= edge_margin)
       & ((contact[..., 2] - observed.height).abs() <= 0.025)
     )
+    safe_support = safe_tread_contact & (observed.tile == self._target_tile)
     target_error_sq = (contact[..., :2] - self._target[..., :2]).square().sum(dim=-1)
     on_target = (
       safe_support
@@ -843,10 +907,12 @@ class stair_foothold_reward(ManagerTermBase):
     # After touchdown, confirm consecutive loaded contacts on the target tread.
     confirming = on_target & (touchdown | self._pending_landing)
     loaded = confirming
+    has_support_force = None
     if self._support_sensor is not None:
       force = self._support_sensor.data.force
       assert force is not None
-      loaded = loaded & (force[:, self._support_order, 2].abs() >= min_support_force)
+      has_support_force = force[:, self._support_order, 2].abs() >= min_support_force
+      loaded = loaded & has_support_force
     if self._support_travel is not None:
       assert self._previous_support_xy is not None
       foot_xy = foot[..., :2]
@@ -879,6 +945,21 @@ class stair_foothold_reward(ManagerTermBase):
       env.extras["log"]["Metrics/stair_descent/landing_slip_mean"] = (
         confirmed_travel / landings.sum().clamp_min(1.0)
       )
+    if self._handoff_steps is not None:
+      assert has_support_force is not None
+      rear_support_score = self._descent_rear_support_score(
+        observed,
+        supporting,
+        eligible,
+        safe_tread_contact,
+        has_support_force,
+        support_steps,
+      )
+      rear_support_bonus = rear_support_scale * rear_support_score
+      env.extras["log"]["Metrics/stair_descent/rear_support_bonus"] = (
+        rear_support_bonus.mean()
+      )
+      landing_score = landing_score + rear_support_bonus
     if approach_height > 0.0:
       swing_delta = foot[..., :2] - self._last_contact[..., :2]
       swing_progress = (swing_delta * velocity[:, None]).sum(dim=-1)
