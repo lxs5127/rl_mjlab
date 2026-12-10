@@ -575,6 +575,170 @@ class stair_swing_clearance_cost(ManagerTermBase):
     return torch.where(valid & approaching, cost, 0.0).amax(dim=-1).mean(dim=-1)
 
 
+class _DescentRearStep:
+  """Track one rear foot following a front foot onto a lower tread."""
+
+  def __init__(self, env: ManagerBasedRlEnv, front: list[int], rear: list[int]):
+    self.front = front
+    self.rear = rear
+    self.step_dt = env.step_dt
+    shape = (env.num_envs, len(rear))
+    self.remaining = torch.zeros(shape, dtype=torch.long, device=env.device)
+    self.front_load = torch.zeros_like(self.remaining)
+    self.rear_load = torch.zeros_like(self.remaining)
+    self.tile = torch.zeros_like(self.remaining)
+    self.level = torch.zeros_like(self.remaining)
+    self.start = torch.zeros((*shape, 3), device=env.device)
+    self.target = torch.zeros_like(self.start)
+    self.previous_relative_foot = torch.zeros_like(self.start)
+    self.best_progress = torch.zeros(shape, device=env.device)
+    self.credited_progress = torch.zeros_like(self.best_progress)
+    self.samples = torch.linspace(0.125, 1.0, 8, device=env.device)
+
+  @property
+  def active(self) -> torch.Tensor:
+    return self.remaining > 0
+
+  def reset(self, ids: torch.Tensor | slice) -> None:
+    self.remaining[ids] = 0
+    self.front_load[ids] = 0
+    self.rear_load[ids] = 0
+    self.best_progress[ids] = 0.0
+    self.credited_progress[ids] = 0.0
+
+  def _start_step(
+    self,
+    stairs: _PyramidStairs,
+    contact: torch.Tensor,
+    foot: torch.Tensor,
+    hip: torch.Tensor,
+    radius: torch.Tensor,
+    velocity: torch.Tensor,
+    tread: _StairTread,
+    ready: torch.Tensor,
+    edge_margin: float,
+    max_leg_reach: float,
+    swing_time: float,
+  ) -> None:
+    envs, sides = ready.nonzero(as_tuple=True)
+    if envs.numel() == 0:
+      return
+    source = contact[:, self.rear][envs, sides]
+    lead = contact[:, self.front][envs, sides]
+    path = lead[:, :2] - source[:, :2]
+    candidates = source[:, None, :2] + self.samples[None, :, None] * path[:, None]
+    surface = stairs.tread(candidates)
+    goal_z = surface.height + radius[self.rear][sides, None]
+    goal = torch.cat((candidates, goal_z[..., None]), dim=-1)
+    predicted_hip = hip[:, self.rear][envs, sides].clone()
+    predicted_hip[:, :2] += velocity[envs] * (0.5 * swing_time)
+    reach_sq = (goal - predicted_hip[:, None]).square().sum(dim=-1)
+    source_tile = tread.tile[:, self.rear][envs, sides]
+    source_level = tread.level[:, self.rear][envs, sides]
+    valid = (
+      surface.valid
+      & (surface.tile == source_tile[:, None])
+      & (surface.level == source_level[:, None] - 1)
+      & (surface.edge_distance >= edge_margin)
+      & (reach_sq <= max_leg_reach**2)
+    )
+    # Prefer the point closest to the same-side front foot, on the next lower tread.
+    preference = torch.where(valid, self.samples, -1.0)
+    best, indices = preference.max(dim=-1)
+    priorities = torch.full_like(self.best_progress, -1.0)
+    priorities[envs, sides] = best
+    chosen = (best > 0.0) & (sides == priorities.argmax(dim=-1)[envs])
+    envs, sides, indices = envs[chosen], sides[chosen], indices[chosen]
+    self.start[envs, sides] = foot[:, self.rear][envs, sides]
+    self.target[envs, sides] = goal[chosen, indices]
+    self.tile[envs, sides] = source_tile[chosen]
+    self.level[envs, sides] = source_level[chosen] - 1
+    self.remaining[envs, sides] = max(1, round(2 * swing_time / self.step_dt))
+
+  def compute(
+    self,
+    stairs: _PyramidStairs,
+    tread: _StairTread,
+    contact: torch.Tensor,
+    foot: torch.Tensor,
+    hip: torch.Tensor,
+    radius: torch.Tensor,
+    velocity: torch.Tensor,
+    loaded: torch.Tensor,
+    safe_contact: torch.Tensor,
+    supporting: torch.Tensor,
+    touchdown: torch.Tensor,
+    eligible: torch.Tensor,
+    edge_margin: float,
+    max_leg_reach: float,
+    landing_radius: float,
+    swing_time: float,
+    support_steps: int,
+  ) -> tuple[torch.Tensor, torch.Tensor]:
+    front, rear = self.front, self.rear
+    self.front_load.add_(1).clamp_max_(support_steps).masked_fill_(
+      ~(loaded & safe_contact)[:, front], 0
+    )
+    gap = contact[:, front, :2] - contact[:, rear, :2]
+    had_target = self.active
+    ready = (
+      ~had_target.any(dim=-1, keepdim=True)
+      & (self.front_load >= support_steps)
+      & loaded[:, rear]
+      & tread.valid[:, rear]
+      & (tread.tile[:, front] == tread.tile[:, rear])
+      & (tread.level[:, front] < tread.level[:, rear])
+      & ((gap * velocity[:, None]).sum(dim=-1) > 0.0)
+    )
+    self._start_step(
+      stairs, contact, foot, hip, radius, velocity, tread, ready,
+      edge_margin, max_leg_reach, swing_time,
+    )
+    active = self.active
+    position = foot[:, rear]
+    relative = position - hip[:, rear]
+    delta = relative - self.previous_relative_foot
+    self.previous_relative_foot.copy_(relative)
+    same_tread = tread.valid[:, rear] & (tread.tile[:, rear] == self.tile)
+    over_goal = same_tread & (tread.level[:, rear] == self.level)
+    step_xy = self.target[..., :2] - self.start[..., :2]
+    xy_error = torch.linalg.vector_norm(self.target[..., :2] - position[..., :2], dim=-1)
+    length = torch.linalg.vector_norm(step_xy, dim=-1).clamp_min(0.01)
+    advance = (1 - xy_error / length).clamp(0.0, 1.0)
+    drop = (self.start[..., 2] - self.target[..., 2]).clamp_min(0.01)
+    descent = (1 - (position[..., 2] - self.target[..., 2]).abs() / drop).clamp(0.0, 1.0)
+    clears_edge = over_goal | (position[..., 2] >= self.start[..., 2] - 0.01)
+    swing = active & eligible[:, rear] & ~supporting[:, rear]
+    progress = 0.5 * (advance * clears_edge + descent * over_goal)
+    forward_motion = (delta[..., :2] * step_xy).sum(dim=-1) > 0.0
+    lowering = over_goal & (delta[..., 2] < 0.0) & (self.credited_progress > 0.0)
+    increment = torch.where(
+      swing & (forward_motion | lowering),
+      (progress - self.best_progress).clamp_min(0),
+      0.0,
+    )
+    self.best_progress.copy_(
+      torch.where(swing, self.best_progress.maximum(progress), self.best_progress)
+    )
+    self.credited_progress.add_(increment)
+
+    on_goal = over_goal & safe_contact[:, rear] & (xy_error <= landing_radius)
+    self.rear_load.add_(1).masked_fill_(~(active & on_goal & loaded[:, rear]), 0)
+    landed = active & (self.rear_load >= support_steps) & (self.credited_progress > 0.0)
+    self.remaining.sub_(1).clamp_min_(0)
+    wrong_landing = had_target & touchdown[:, rear] & ~on_goal
+    ended = (self.remaining == 0) | ~eligible[:, rear] | wrong_landing
+    # Cancel progress credit on an unsuccessful attempt so shuffling in place cannot pay.
+    canceled_credit = torch.where(ended & ~landed, self.credited_progress, 0.0)
+    score = 0.5 * (increment + landed - canceled_credit)
+    clear = ended | landed
+    self.remaining.masked_fill_(clear, 0)
+    self.rear_load.masked_fill_(clear, 0)
+    self.best_progress.masked_fill_(clear, 0.0)
+    self.credited_progress.masked_fill_(clear, 0.0)
+    return score.sum(dim=-1), landed.sum(dim=-1).float()
+
+
 class stair_foothold_reward(ManagerTermBase):
   """Reward supported landings on reachable stair treads."""
 
@@ -642,18 +806,24 @@ class stair_foothold_reward(ManagerTermBase):
     self._handoff_steps: torch.Tensor | None = None
     self._rear_support_steps: torch.Tensor | None = None
     self._front_load_steps: torch.Tensor | None = None
-    if params.get("rear_support_scale", 0.0) > 0.0:
+    rear_support_enabled = params.get("rear_support_scale", 0.0) > 0.0
+    self._rear_step: _DescentRearStep | None = None
+    rear_step_enabled = params.get("rear_step_scale", 0.0) > 0.0
+    if rear_support_enabled or rear_step_enabled:
       if params["direction"] != "down" or self._support_sensor is None:
-        raise ValueError("Rear support requires descent and a support force sensor.")
+        raise ValueError("Rear-leg rewards require descent and a support force sensor.")
       site_names = list(asset_cfg.site_names)
       self._front_feet = [site_names.index(name) for name in ("FR", "FL")]
       self._rear_feet = [site_names.index(name) for name in ("RR", "RL")]
+    if rear_support_enabled:
       handoff_shape = (env.num_envs, len(self._front_feet))
       self._handoff_steps = torch.zeros(
         handoff_shape, dtype=torch.long, device=env.device
       )
       self._rear_support_steps = torch.zeros_like(self._handoff_steps)
       self._front_load_steps = torch.zeros_like(self._handoff_steps)
+    if rear_step_enabled:
+      self._rear_step = _DescentRearStep(env, self._front_feet, self._rear_feet)
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     ids = slice(None) if env_ids is None else env_ids
@@ -671,6 +841,8 @@ class stair_foothold_reward(ManagerTermBase):
       self._handoff_steps[ids] = 0
       self._rear_support_steps[ids] = 0
       self._front_load_steps[ids] = 0
+    if self._rear_step is not None:
+      self._rear_step.reset(ids)
 
   def _plan(
     self,
@@ -819,6 +991,7 @@ class stair_foothold_reward(ManagerTermBase):
     support_slip_scale: float = 0.0,
     double_step_max_height: float = 0.0,
     rear_support_scale: float = 0.0,
+    rear_step_scale: float = 0.0,
   ) -> torch.Tensor:
     del sensor_name, asset_cfg, calf_sensor_name, support_sensor_name
     if self._stairs.edge_half_sizes is None:
@@ -870,7 +1043,11 @@ class stair_foothold_reward(ManagerTermBase):
     )
 
     touchdown = supporting & ~self._was_supporting
-    if approach_height > 0.0 or self._support_travel is not None:
+    if (
+      approach_height > 0.0
+      or self._support_travel is not None
+      or self._rear_step is not None
+    ):
       foot = self._robot.data.site_pos_w[:, self._site_ids]
       tread_xy = torch.where(supporting[..., None], contact[..., :2], foot[..., :2])
     else:
@@ -960,6 +1137,38 @@ class stair_foothold_reward(ManagerTermBase):
         rear_support_bonus.mean()
       )
       landing_score = landing_score + rear_support_bonus
+    if self._rear_step is not None:
+      assert has_support_force is not None
+      rear_step_score, rear_landings = self._rear_step.compute(
+        self._stairs,
+        observed,
+        contact,
+        foot,
+        self._robot.data.body_link_pos_w[:, self._hip_ids],
+        self._foot_radius,
+        velocity,
+        eligible & has_support_force & supporting,
+        safe_tread_contact,
+        supporting,
+        touchdown,
+        eligible,
+        edge_margin,
+        max_leg_reach,
+        landing_radius,
+        swing_time,
+        support_steps,
+      )
+      rear_step_reward = rear_step_scale * rear_step_score
+      env.extras["log"]["Metrics/stair_descent/rear_step_reward"] = (
+        rear_step_reward.mean()
+      )
+      env.extras["log"]["Metrics/stair_descent/rear_step_landings"] = (
+        rear_landings.mean()
+      )
+      env.extras["log"]["Metrics/stair_descent/rear_step_active"] = (
+        self._rear_step.active.any(dim=-1).float().mean()
+      )
+      landing_score = landing_score + rear_step_reward
     if approach_height > 0.0:
       swing_delta = foot[..., :2] - self._last_contact[..., :2]
       swing_progress = (swing_delta * velocity[:, None]).sum(dim=-1)

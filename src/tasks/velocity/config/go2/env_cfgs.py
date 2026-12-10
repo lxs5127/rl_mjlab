@@ -193,7 +193,7 @@ def unitree_go2_rough_env_cfg(
       "support_sensor_name": feet_ground_cfg.name,
       "min_support_force": 15.0,
       "support_slip_scale": 0.02,
-      "rear_support_scale": 0.15,
+      "rear_step_scale": 0.2,
     },
   )
 
