@@ -1201,6 +1201,7 @@ class stair_foothold_reward(ManagerTermBase):
     rear_support_scale: float = 0.0,
     rear_step_scale: float = 0.0,
     hip_drop_allowance: float = 0.0,
+    impact_threshold: float = 0.0,
   ) -> torch.Tensor:
     del sensor_name, asset_cfg, calf_sensor_name, support_sensor_name
     if self._stairs.edge_half_sizes is None:
@@ -1349,6 +1350,21 @@ class stair_foothold_reward(ManagerTermBase):
       env.extras["log"]["Metrics/stair_descent/support_slip_distance_m"] = slip_distance
       env.extras["log"]["Metrics/stair_descent/support_slip_starts"] = slip_starts.mean()
       landing_score = landing_score - slip_cost
+    if impact_threshold > 0:
+      # One cost per touchdown on the next lower tread, independent of target validity.
+      assert self._support_sensor is not None
+      history = self._support_sensor.data.force_history
+      assert history is not None
+      peak_z = history[:, self._support_order, :, 2].abs().amax(dim=-1)
+      lower = (
+        touchdown & moving & tread_contact
+        & (observed.tile == self._liftoff_tile)
+        & (observed.level == self._liftoff_level - 1)
+      )
+      excess = ((peak_z - impact_threshold) / 100.0).clamp(0, 2)
+      impact = (lower * excess.square()).sum(dim=-1)
+      landing_score = landing_score - impact
+      env.extras["log"]["Metrics/stair_descent/impact_cost"] = impact.mean()
     if self._handoff_steps is not None:
       assert has_support_force is not None
       rear_support_score = self._descent_rear_support_score(

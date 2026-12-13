@@ -152,6 +152,7 @@ def evaluate(label, checkpoint, speed, cases, trials, device, seconds):
 def summarize(label, speed, cases, trials, start, trace):
     for index,(direction,h) in enumerate(cases):
         firsts,peaks,slips=[],[],[]
+        speeds=[]
         total=rear=passed=failed=timed=0
         counts = np.zeros(8, dtype=np.int64)
         ids=np.flatnonzero(start[:,-1]==index)
@@ -167,6 +168,11 @@ def summarize(label, speed, cases, trials, start, trace):
                 passed+=int(not done[idx[0]])
             else:
                 timed+=1
+            if len(idx) and not done[idx[0]]:
+                entry = np.flatnonzero(a[:,0] >= 1.5)
+                exit_ = np.flatnonzero(a[:,0] >= 3.0)
+                if entry.size and exit_.size and exit_[0] > entry[0]:
+                    speeds.append(1.5 / (0.02 * (exit_[0] - entry[0])))
             t,p,s,r,all_f,n=stats(dict(x=a[:,0],ended=bool(len(idx)),support=a[:,3:7]>0,fz=a[:,7:11],
                          max_fz=a[:,11:15],level=a[:,15:19],xy=a[:,19:].reshape(-1,4,2)),direction)
             if t is not None:
@@ -186,21 +192,23 @@ def summarize(label, speed, cases, trials, start, trace):
                    rear_same_step_pct=percent(same, steps), rear_step_samples=steps,
                    diagonal_only_pct=percent(diagonal, frames),
                    rear_no_support_pct=percent(off, frames),
-                   rear_unloaded_pct=percent(unloaded, frames))
+                   rear_unloaded_pct=percent(unloaded, frames),
+                   passed_stair_speed_mps=round(float(np.mean(speeds)),3) if speeds else "")
 if __name__=="__main__":
     e.configure_torch_backends()
     test="--test" in sys.argv
     groups = [("test" if test else "base", 0, original)]
     if not test:
         requested = sys.argv[1:] or ["H"]
-        if "J" in requested or "M" in requested:
+        landing = bool({"P", "Q"}.intersection(requested))
+        if landing or "J" in requested or "M" in requested:
             # Reuse H when available. Never retrain controls or overwrite the H/I results.
             if "H" not in requested and (out/"H.path").is_file():
                 control = Path((out/"H.path").read_text().strip()) / "model_20900.pt"
                 if control.is_file():
                     groups.append(("H", 1000, control))
             pointers = out
-            out = out / "gait"
+            out = out / ("landing" if landing else "gait")
             out.mkdir(exist_ok=True)
         else:
             pointers = out

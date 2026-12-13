@@ -5,6 +5,8 @@ from mjlab.managers.manager_base import ManagerTermBase
 from src.tasks.velocity.mdp.rewards import _PyramidStairs
 
 RUNS = {
+    "P": ("server_P_impact_4096_1k", 1000),
+    "Q": ("server_Q_early_4096_1k", 1000),
     "H": ("server_H_control_4096_1k", 1000),
     "I": ("server_I_reach_4096_3k", 3000),
     "J": ("server_J_gait_4096_1k", 1000),
@@ -55,6 +57,12 @@ def apply_variant(env, group):
     descent = env.rewards["stair_descent_foothold"]
     gait.params.update(descent_hold_steps=0, stair_scale=1.0 if group == "J" else 0.4)
     descent.params.update(support_slip_steps=0, rear_step_scale=1.0 if group == "M" else 0.2)
+    if group == "P":
+        sensor = next(s for s in env.scene.sensors if s.name == "feet_ground_contact")
+        sensor.history_length = env.decimation
+        descent.params["impact_threshold"] = 300.0
+    if group == "Q":
+        descent.params["approach_height"] = 0.12
     if group == "I":
         descent.params["hip_drop_allowance"]=0.10
         env.rewards["descent_reach"]=RewardTermCfg(

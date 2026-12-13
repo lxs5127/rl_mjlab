@@ -11,14 +11,15 @@ flock -n 9 || { echo "Queue already running"; exit 1; }
 case ${1:-} in
     all|eval|check) runs=(H I) ;;
     gait|gait-eval|gait-check) runs=(J M) ;;
-    *) echo "Usage: bash scripts/go2_server/run.sh all|eval|check|gait|gait-eval|gait-check"; exit 2 ;;
+    landing|landing-eval|landing-check) runs=(P Q) ;;
+    *) echo "Usage: bash scripts/go2_server/run.sh {all|eval|check|gait|gait-eval|gait-check|landing|landing-eval|landing-check}"; exit 2 ;;
 esac
 for g in "${runs[@]}"; do
     python scripts/go2_server/train_group.py "$g" check
 done
 case $1 in
-    check|gait-check) exit 0 ;;
-    all|gait)
+    check|gait-check|landing-check) exit 0 ;;
+    all|gait|landing)
         for g in "${runs[@]}"; do
             python -u scripts/go2_server/train_group.py "$g" 2>&1 | tee "$out/$RUN_STAMP-$g.log"
         done ;;

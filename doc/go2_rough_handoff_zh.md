@@ -2,6 +2,8 @@
 
 更新于 2026-12-13。项目基于 MuJoCo、MJLab 和 RSL-RL PPO，控制策略读取机身、关节和地形高度扫描并输出关节目标。楼梯实验使用 `Unitree-GO2-Rough`。
 
+后续版本 `66a58cf` 的默认奖励、服务器 H/I/J/M 组差异和 H 组训练日志均值见 [Go2 Rough 奖励清单](go2_rough_rewards_zh.md)。下文保留交接时的实验记录。
+
 ## 当前基线
 
 当前优先保留的模型是 [后脚跟步版 model_19900.pt](../logs/rsl_rl/go2_velocity/2026-12-10_18-25-59_rough_stairs_rear_step_18k/model_19900.pt)。这轮从 2,000 轮平地训练的 `model_1999.pt` 开始，用 Rough 配置计划续训 18,000 轮。本地保存到 `model_19900.pt`，训练日志记录到第 19985 轮。以下历史评测使用的是本地可用的 `model_19900.pt`。
