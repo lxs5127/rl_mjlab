@@ -90,7 +90,10 @@ def unitree_go2_rough_env_cfg(
   )
   cfg.rewards["track_linear_velocity"].params["z_error_weight"] = 0.0
   if not flat_pretrain:
-    cfg.rewards["track_linear_velocity"].weight = 1.5
+    velocity_reward = cfg.rewards["track_linear_velocity"]
+    velocity_reward.func = mdp.stair_scaled_linear_velocity
+    velocity_reward.weight = 1.5
+    velocity_reward.params["descent_scale"] = 1.0
     cfg.rewards["body_orientation_l2"].params["roll_only"] = True
     cfg.rewards["pose"].weight = 0.6
   cfg.rewards["lin_vel_z"] = RewardTermCfg(func=mdp.lin_vel_z_l2, weight=-1.0)
@@ -116,6 +119,7 @@ def unitree_go2_rough_env_cfg(
   gait_reward.func = mdp.stair_scaled_feet_gait
   gait = gait_reward.params
   gait["stair_scale"] = 0.4  # Effective weight 0.2 on stairs and 0.5 elsewhere.
+  gait["descent_hold_steps"] = 0 if flat_pretrain else 3
   stance_time = gait["period"] * gait["threshold"]
   cfg.rewards["stair_foot_edge"] = RewardTermCfg(
     func=mdp.stair_foot_edge_cost,
@@ -193,6 +197,7 @@ def unitree_go2_rough_env_cfg(
       "support_sensor_name": feet_ground_cfg.name,
       "min_support_force": 15.0,
       "support_slip_scale": 0.02,
+      "support_slip_steps": 8,
       "rear_step_scale": 0.2,
     },
   )

@@ -21,6 +21,13 @@ class UniformVelocityCommand(MjlabUniformVelocityCommand):
   def __init__(self, cfg: "UniformVelocityCommandCfg", env: ManagerBasedRlEnv):
     super().__init__(cfg, env)
     self._curriculum_sampling: tuple[float, float, float] | None = None
+    self._descent_column: int | None = None
+    if cfg.descent_speed_mix:
+      terrain = env.scene.terrain
+      generator = terrain.cfg.terrain_generator if terrain is not None else None
+      if generator is None or not generator.curriculum:
+        raise ValueError("Descent speed sampling requires a terrain curriculum.")
+      self._descent_column = list(generator.sub_terrains).index("pyramid_stairs")
 
   def configure_curriculum_sampling(
     self, fraction: float, initial_limit: float, increment: float
@@ -56,6 +63,18 @@ class UniformVelocityCommand(MjlabUniformVelocityCommand):
       near_min + (limit - near_min) * mix,
       familiar_min + (initial_limit - familiar_min) * mix,
     )
+    if self._descent_column is not None:
+      # Reuse the existing draws so selection and the other terrains are unchanged.
+      terrain = self._env.scene.terrain
+      assert terrain is not None
+      descent = terrain.terrain_types[straight_ids] == self._descent_column
+      quantile = draw[selected] / fraction
+      descent_speed = torch.where(
+        quantile < 0.40,
+        0.3 + 0.2 * mix,
+        torch.where(quantile < 0.75, 0.5 + 0.3 * mix, 0.8 + 0.2 * mix),
+      )
+      speed = torch.where(descent, descent_speed.clamp(minimum, limit), speed)
     self.vel_command_b[straight_ids, 0] = speed
     self.vel_command_b[straight_ids, 1:] = 0.0
     self.vel_command_w[straight_ids] = self.vel_command_b[straight_ids]
@@ -65,5 +84,8 @@ class UniformVelocityCommand(MjlabUniformVelocityCommand):
 
 @dataclass(kw_only=True)
 class UniformVelocityCommandCfg(MjlabUniformVelocityCommandCfg):
+  # Split straight commands on descending stairs into slow/mid/fast bands.
+  descent_speed_mix: bool = False
+
   def build(self, env: ManagerBasedRlEnv) -> UniformVelocityCommand:
     return UniformVelocityCommand(self, env)

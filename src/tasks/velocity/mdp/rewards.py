@@ -185,15 +185,13 @@ def feet_gait(
   command_threshold: float,
   command_name: str,
   sensor_name: str,
+  stance_extension: torch.Tensor | None = None,
 ) -> torch.Tensor:
   sensor: ContactSensor = env.scene[sensor_name]
   is_contact = sensor.data.current_contact_time > 0
-  global_phase = ((env.episode_length_buf * env.step_dt) / period).unsqueeze(1)
-  offsets = torch.as_tensor(offset, device=env.device, dtype=global_phase.dtype).view(
-    1, -1
-  )
-  leg_phase = (global_phase + offsets) % 1.0
-  is_stance = leg_phase < threshold
+  is_stance = _leg_phase(env, period, offset) < threshold
+  if stance_extension is not None:
+    is_stance |= stance_extension
   reward = (is_stance == is_contact).float().mean(dim=1)
   if command_name is not None:
     command = env.command_manager.get_command(command_name)
@@ -204,6 +202,11 @@ def feet_gait(
       scale = (total_command > command_threshold).float()
       reward *= scale
   return reward
+
+
+def _leg_phase(env: ManagerBasedRlEnv, period: float, offset: list[float]) -> torch.Tensor:
+  phase = (env.episode_length_buf * env.step_dt / period)[:, None]
+  return (phase + torch.as_tensor(offset, device=env.device, dtype=phase.dtype)) % 1.0
 
 
 def feet_slip(
@@ -399,12 +402,128 @@ def _box_signed_distance(delta: torch.Tensor) -> torch.Tensor:
   return outside + inside
 
 
+class stair_scaled_linear_velocity(ManagerTermBase):
+  """Scale velocity tracking where the commanded path descends a stair riser."""
+
+  def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    descent_scale = cfg.params.get("descent_scale", 1.0)
+    if not 0.0 <= descent_scale <= 1.0:
+      raise ValueError("Descent velocity reward scale must be between zero and one.")
+    self._stairs = _PyramidStairs(env) if descent_scale < 1.0 else None
+
+  def __call__(
+    self,
+    env: ManagerBasedRlEnv,
+    std: float,
+    command_name: str,
+    asset_cfg: SceneEntityCfg = _DEFAULT_ASSET_CFG,
+    z_error_weight: float = 2.0,
+    descent_scale: float = 1.0,
+  ) -> torch.Tensor:
+    reward = track_linear_velocity(env, std, command_name, asset_cfg, z_error_weight)
+    if self._stairs is None or self._stairs.edge_half_sizes is None:
+      return reward
+
+    command = env.command_manager.get_command(command_name)
+    assert command is not None
+    robot: Entity = env.scene[asset_cfg.name]
+    speed = torch.linalg.vector_norm(command[:, :2], dim=-1)
+    x, y = (command[:, :2] / speed.clamp_min(1e-6)[:, None]).unbind(dim=-1)
+    yaw = robot.data.heading_w
+    cos_yaw, sin_yaw = yaw.cos(), yaw.sin()
+    forward = torch.stack((cos_yaw * x - sin_yaw * y, sin_yaw * x + cos_yaw * y), dim=-1)
+    base = robot.data.root_link_pos_w[:, :2]
+    preview = 0.225 * forward
+    # Inspect the stair span under the body, including when it straddles a riser.
+    tread = self._stairs.tread(torch.stack((base - preview, base + preview), dim=1))
+    descending = (
+      (speed > 0.1)
+      & tread.valid.all(dim=1)
+      & (tread.tile[:, 0] == tread.tile[:, 1])
+      & (tread.level[:, 1] < tread.level[:, 0])
+    )
+    env.extras["log"]["Metrics/stair_descent/velocity_scale_active"] = (
+      descending.float().mean()
+    )
+    return reward * torch.where(descending, descent_scale, 1.0)
+
+
 class stair_scaled_feet_gait(ManagerTermBase):
   """Reduce the fixed contact timing reward on stair tiles."""
 
   def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRlEnv):
     super().__init__(env)
     self._stairs = _PyramidStairs(env)
+    self._released = torch.zeros((env.num_envs, 4), dtype=torch.bool, device=env.device)
+    self._hold_candidate = torch.zeros_like(self._released)
+    if cfg.params.get("descent_hold_steps", 0) > 0:
+      sensor = env.scene[cfg.params["sensor_name"]]
+      geom_names = [name.rsplit("/", 1)[-1] for name in sensor.primary_names]
+      self._front = [geom_names.index(f"{foot}_foot_collision") for foot in ("FR", "FL")]
+      self._rear = [geom_names.index(f"{foot}_foot_collision") for foot in ("RL", "RR")]
+      stair_sensor = env.scene["stair_foot_contact"]
+      stair_names = [name.rsplit("/", 1)[-1] for name in stair_sensor.primary_names]
+      self._stair_order = [stair_names.index(name) for name in geom_names]
+
+  def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
+    ids = slice(None) if env_ids is None else env_ids
+    self._released[ids] = False
+    self._hold_candidate[ids] = False
+
+  def _descent_hold(
+    self, env: ManagerBasedRlEnv, period: float, offset: list[float],
+    threshold: float, command_name: str, command_threshold: float,
+    sensor_name: str, steps: int,
+  ) -> torch.Tensor:
+    phase = _leg_phase(env, period, offset)
+    early_swing = (phase >= threshold) & (phase < threshold + steps * env.step_dt / period)
+    command = env.command_manager.get_command(command_name)
+    assert command is not None
+    robot = env.scene["robot"]
+    speed = torch.linalg.vector_norm(command[:, :2], dim=-1)
+    x, y = (command[:, :2] / speed.clamp_min(1e-6)[:, None]).unbind(dim=-1)
+    yaw = robot.data.heading_w
+    forward = torch.stack((yaw.cos() * x - yaw.sin() * y, yaw.sin() * x + yaw.cos() * y), dim=-1)
+    base = robot.data.root_link_pos_w[:, :2]
+    preview = 0.225 * forward
+    path = self._stairs.tread(torch.stack((base - preview, base + preview), dim=1))
+    downhill = (
+      (speed > command_threshold) & path.valid.all(dim=-1)
+      & (path.tile[:, 0] == path.tile[:, 1]) & (path.level[:, 1] < path.level[:, 0])
+    )
+    sensor = env.scene["stair_foot_contact"]
+    data = sensor.data
+    slots = sensor.cfg.num_slots
+    top = ((data.found > 0) & (data.normal[..., 2] < -0.5)).unflatten(1, (-1, slots))
+    index = top.int().argmax(dim=-1)[..., None, None].expand(-1, -1, 1, 3)
+    point = data.pos.unflatten(1, (-1, slots)).gather(2, index).squeeze(2)[:, self._stair_order]
+    tread = self._stairs.tread(point[..., :2])
+    ground = env.scene[sensor_name].data
+    force = ground.force[..., 2].abs()
+    loaded = (
+      top.any(dim=-1)[:, self._stair_order] & tread.valid
+      & ((point[..., 2] - tread.height).abs() <= 0.025) & (force >= 15.0)
+    )
+    front, rear = self._front, self._rear
+    rear_safe = loaded[:, rear] & (tread.edge_distance[:, rear] >= 0.04)
+    self._hold_candidate[:, rear] = torch.where(
+      early_swing[:, rear], self._hold_candidate[:, rear], rear_safe
+    )
+    front_caught = (
+      loaded[:, front] & (tread.tile[:, front] == path.tile[:, 1:2])
+      & (tread.level[:, front] <= path.level[:, 1:2])
+      & (ground.current_contact_time[:, front] <= (steps + 0.5) * env.step_dt)
+    )
+    self._released[:, rear] = early_swing[:, rear] & (
+      self._released[:, rear] | front_caught
+    )
+    hold = torch.zeros_like(early_swing)
+    hold[:, rear] = (
+      early_swing[:, rear] & downhill[:, None] & ~self._released[:, rear]
+      & self._hold_candidate[:, rear] & (~loaded[:, rear] | rear_safe)
+    )
+    return hold
 
   def __call__(
     self,
@@ -416,9 +535,17 @@ class stair_scaled_feet_gait(ManagerTermBase):
     command_name: str,
     sensor_name: str,
     stair_scale: float,
+    descent_hold_steps: int = 0,
   ) -> torch.Tensor:
+    hold = None
+    if descent_hold_steps > 0 and self._stairs.edge_half_sizes is not None:
+      hold = self._descent_hold(
+        env, period, offset, threshold, command_name, command_threshold,
+        sensor_name, descent_hold_steps,
+      )
+      env.extras["log"]["Metrics/stair_descent/gait_hold_active"] = hold.any(dim=1).float().mean()
     reward = feet_gait(
-      env, period, offset, threshold, command_threshold, command_name, sensor_name
+      env, period, offset, threshold, command_threshold, command_name, sensor_name, hold
     )
     if self._stairs.edge_half_sizes is None:
       return reward
@@ -739,6 +866,65 @@ class _DescentRearStep:
     return score.sum(dim=-1), landed.sum(dim=-1).float()
 
 
+class _DescentSupportSlip:
+  """Measure ground-relative foot travel after a loaded step down."""
+
+  def __init__(self, shape: tuple[int, int], device: str):
+    self.last_tile = torch.full(shape, -1, dtype=torch.long, device=device)
+    self.last_level = torch.zeros_like(self.last_tile)
+    self.steps_left = torch.zeros_like(self.last_tile)
+    self.previous_xy = torch.zeros((*shape, 2), device=device)
+    self.travel = torch.zeros(shape, device=device)
+
+  def reset(self, ids: torch.Tensor | slice) -> None:
+    self.last_tile[ids] = -1
+    self.steps_left[ids] = 0
+    self.travel[ids] = 0.0
+
+  def compute(
+    self,
+    tread: _StairTread,
+    foot_xy: torch.Tensor,
+    tread_contact: torch.Tensor,
+    supporting: torch.Tensor,
+    touchdown: torch.Tensor,
+    has_support_force: torch.Tensor,
+    moving: torch.Tensor,
+    window_steps: int,
+    slip_scale: float,
+  ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    same_tile = tread.tile == self.last_tile
+    lower_touchdown = touchdown & same_tile & (tread.level == self.last_level - 1)
+    on_tread = tread_contact & moving
+    # A negative counter waits for first load on the new tread; zero is idle.
+    waiting = on_tread & (
+      lower_touchdown | ((self.steps_left < 0) & same_tile & (tread.level == self.last_level))
+    )
+    starts = waiting & has_support_force
+    tracking = self.steps_left > 0
+    loaded = tracking & on_tread & has_support_force
+    step_travel = torch.linalg.vector_norm(foot_xy - self.previous_xy, dim=-1)
+    self.previous_xy.copy_(foot_xy)
+    previous_quality = torch.exp(-torch.square(self.travel / slip_scale))
+    self.travel.add_(torch.where(loaded, step_travel, 0.0))
+    quality = torch.exp(-torch.square(self.travel / slip_scale))
+    # The increments sum to at most one unit of cost per footfall.
+    cost = (previous_quality - quality).sum(dim=-1)
+
+    self.steps_left.sub_(1).clamp_min_(0)
+    self.steps_left.masked_fill_(~on_tread, 0)
+    self.steps_left.masked_fill_(waiting & ~starts, -1)
+    self.steps_left.masked_fill_(starts, window_steps)
+    finished = tracking & (self.steps_left == 0)
+    finished_distance = (self.travel * finished).sum() / finished.sum().clamp_min(1)
+    self.travel.masked_fill_(self.steps_left <= 0, 0.0)
+    self.last_tile.copy_(
+      torch.where(tread_contact, tread.tile, self.last_tile.masked_fill(supporting, -1))
+    )
+    self.last_level.copy_(torch.where(tread_contact, tread.level, self.last_level))
+    return cost, finished_distance, starts.float().sum(dim=-1)
+
+
 class stair_foothold_reward(ManagerTermBase):
   """Reward supported landings on reachable stair treads."""
 
@@ -789,7 +975,17 @@ class stair_foothold_reward(ManagerTermBase):
     self._support_count = torch.zeros(shape, dtype=torch.long, device=env.device)
     self._previous_support_xy: torch.Tensor | None = None
     self._support_travel: torch.Tensor | None = None
-    if params.get("support_slip_scale", 0.0) > 0.0:
+    self._descent_slip: _DescentSupportSlip | None = None
+    slip_scale = params.get("support_slip_scale", 0.0)
+    if params.get("support_slip_steps", 0) > 0:
+      if (
+        params["direction"] != "down"
+        or self._support_sensor is None
+        or slip_scale <= 0.0
+      ):
+        raise ValueError("Descent slip requires a support force sensor and positive scale.")
+      self._descent_slip = _DescentSupportSlip(shape, env.device)
+    elif slip_scale > 0.0:
       self._previous_support_xy = torch.zeros((*shape, 2), device=env.device)
       self._support_travel = torch.zeros(shape, device=env.device)
     self._last_contact = torch.zeros((*shape, 3), device=env.device)
@@ -835,6 +1031,8 @@ class stair_foothold_reward(ManagerTermBase):
     self._support_count[ids] = 0
     if self._support_travel is not None:
       self._support_travel[ids] = 0.0
+    if self._descent_slip is not None:
+      self._descent_slip.reset(ids)
     self._liftoff_tile[ids] = -1
     if self._handoff_steps is not None:
       assert self._rear_support_steps is not None and self._front_load_steps is not None
@@ -989,6 +1187,7 @@ class stair_foothold_reward(ManagerTermBase):
     support_sensor_name: str | None = None,
     min_support_force: float = 0.0,
     support_slip_scale: float = 0.0,
+    support_slip_steps: int = 0,
     double_step_max_height: float = 0.0,
     rear_support_scale: float = 0.0,
     rear_step_scale: float = 0.0,
@@ -1046,6 +1245,7 @@ class stair_foothold_reward(ManagerTermBase):
     if (
       approach_height > 0.0
       or self._support_travel is not None
+      or self._descent_slip is not None
       or self._rear_step is not None
     ):
       foot = self._robot.data.site_pos_w[:, self._site_ids]
@@ -1053,12 +1253,12 @@ class stair_foothold_reward(ManagerTermBase):
     else:
       tread_xy = contact[..., :2]
     observed = self._stairs.tread(tread_xy)
-    safe_tread_contact = (
+    tread_contact = (
       supporting
       & observed.valid
-      & (observed.edge_distance >= edge_margin)
       & ((contact[..., 2] - observed.height).abs() <= 0.025)
     )
+    safe_tread_contact = tread_contact & (observed.edge_distance >= edge_margin)
     safe_support = safe_tread_contact & (observed.tile == self._target_tile)
     target_error_sq = (contact[..., :2] - self._target[..., :2]).square().sum(dim=-1)
     on_target = (
@@ -1122,6 +1322,23 @@ class stair_foothold_reward(ManagerTermBase):
       env.extras["log"]["Metrics/stair_descent/landing_slip_mean"] = (
         confirmed_travel / landings.sum().clamp_min(1.0)
       )
+    if self._descent_slip is not None:
+      assert has_support_force is not None
+      slip_cost, slip_distance, slip_starts = self._descent_slip.compute(
+        observed,
+        foot[..., :2],
+        tread_contact,
+        supporting,
+        touchdown,
+        has_support_force,
+        moving,
+        support_slip_steps,
+        support_slip_scale,
+      )
+      env.extras["log"]["Metrics/stair_descent/support_slip_cost"] = slip_cost.mean()
+      env.extras["log"]["Metrics/stair_descent/support_slip_distance_m"] = slip_distance
+      env.extras["log"]["Metrics/stair_descent/support_slip_starts"] = slip_starts.mean()
+      landing_score = landing_score - slip_cost
     if self._handoff_steps is not None:
       assert has_support_force is not None
       rear_support_score = self._descent_rear_support_score(
