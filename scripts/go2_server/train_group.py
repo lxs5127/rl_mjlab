@@ -4,26 +4,21 @@ import os
 import sys
 import torch
 from train import TrainConfig, run_train
-from stair_variants import apply_variant
+from stair_variants import RUNS, apply_variant
 
 task = "Unitree-GO2-Rough"
 label = sys.argv[1]
-group = {"H":"A","I":"D"}[label]
-name = "server_H_control_4096_1k" if label=="H" else "server_I_reach_4096_3k"
+name, iterations = RUNS[label]
 cfg = TrainConfig.from_task(task)
 cfg.env.scene.num_envs = 4096
 cfg.env.scene.terrain.terrain_generator.seed = 42
 cfg.env.curriculum["command_vel"].params["max_forward_speed"] = 1.0
 cfg.env.commands["twist"].descent_speed_mix = False
 cfg.env.rewards["track_linear_velocity"].params.update(descent_scale=1.0)
-cfg.env.rewards["foot_gait"].params.update(descent_hold_steps=0)
-cfg.env.rewards["stair_descent_foothold"].params.update(
-    support_slip_steps=0, rear_step_scale=0.2
-)
-apply_variant(cfg.env, group)
+apply_variant(cfg.env, label)
 agent = cfg.agent
 agent.seed = 42
-agent.max_iterations = 1000 if label=="H" else 3000
+agent.max_iterations = iterations
 agent.save_interval = 100
 agent.logger = "tensorboard"
 agent.upload_model = False
@@ -36,7 +31,9 @@ ckpt = root / agent.load_run / agent.load_checkpoint
 log = root / (os.environ["RUN_STAMP"] + "_" + name)
 if sys.argv[2:] == ["check"]:
     assert ckpt.is_file() and not log.exists()
-    print(label, cfg.env.scene.num_envs, agent.max_iterations, name, cfg.env.commands["twist"].descent_speed_mix, log)
+    print(label, cfg.env.scene.num_envs, agent.max_iterations, name,
+          "stair_scale", cfg.env.rewards["foot_gait"].params["stair_scale"],
+          "rear_step_scale", cfg.env.rewards["stair_descent_foothold"].params["rear_step_scale"])
 else:
     assert torch.cuda.is_available()
     log.mkdir(exist_ok=False)

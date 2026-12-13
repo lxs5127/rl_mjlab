@@ -1,8 +1,15 @@
-"""Reachability intervention for the 4096-environment comparison."""
+"""Single-variable experiments relative to the H control."""
 import torch
 from mjlab.managers import RewardTermCfg, SceneEntityCfg
 from mjlab.managers.manager_base import ManagerTermBase
 from src.tasks.velocity.mdp.rewards import _PyramidStairs
+
+RUNS = {
+    "H": ("server_H_control_4096_1k", 1000),
+    "I": ("server_I_reach_4096_3k", 3000),
+    "J": ("server_J_gait_4096_1k", 1000),
+    "M": ("server_M_rear_step_4096_1k", 1000),
+}
 
 def heading(robot):
     yaw = robot.data.heading_w
@@ -44,8 +51,11 @@ class DescentCost(ManagerTermBase):
 
 
 def apply_variant(env, group):
+    gait = env.rewards["foot_gait"]
     descent = env.rewards["stair_descent_foothold"]
-    if group == "D":
+    gait.params.update(descent_hold_steps=0, stair_scale=1.0 if group == "J" else 0.4)
+    descent.params.update(support_slip_steps=0, rear_step_scale=1.0 if group == "M" else 0.2)
+    if group == "I":
         descent.params["hip_drop_allowance"]=0.10
         env.rewards["descent_reach"]=RewardTermCfg(
             func=DescentCost,weight=-0.15,params=dict(preview=0.48,

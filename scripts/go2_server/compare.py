@@ -7,10 +7,39 @@ import sys
 import numpy as np
 import torch
 import evaluate_go2_stairs as e
+from stair_variants import RUNS
 
 out = Path("logs/go2_server").resolve()
 original = Path("logs/rsl_rl/go2_velocity/2026-12-10_18-25-59_rough_stairs_rear_step_18k/model_19900.pt")
 seed = 42
+
+def alternations(support, levels, direction):
+    """Count switches of the first foot with two consecutive supported samples."""
+    lead = []
+    for level in (range(-5, 1) if direction == "up" else range(5, -1, -1)):
+        touches = (levels == level) & support
+        hits = np.argwhere(touches[1:] & touches[:-1])
+        unique = len(hits) and (len(hits) == 1 or hits[1, 0] != hits[0, 0])
+        lead.append(int(hits[0, 1]) if unique else None)
+    return sum(a != b and a is not None and b is not None for a, b in zip(lead, lead[1:]))
+
+
+def rear_steps(support, levels, inside):
+    """Ignore brief contact flicker. Count same-tread returns after >=60 ms off."""
+    same = count = 0
+    for foot in (2, 3):
+        on = support[:, foot]
+        level = levels[:, foot]
+        stable = on[:-1] & on[1:] & (level[:-1] == level[1:])
+        if not stable.size:
+            continue
+        events = np.flatnonzero(stable & ~np.r_[False, stable[:-1]])
+        for prev, cur in zip(events, events[1:]):
+            if inside[cur] and cur >= 3 and not on[cur-3:cur].any():
+                count += 1
+                same += int(level[cur] == level[prev])
+    return same, count
+
 
 def stats(traces, direction):
     # Each sample has four feet in FR FL RR RL order.
@@ -22,7 +51,7 @@ def stats(traces, direction):
     inside = (traces["x"] >= 1.5) & (traces["x"] < 3.)
     total = force[inside].sum()
     rear = force[inside,2:].sum()
-    peak, slip, lead = [], [], []
+    peak, slip = [], []
     # Front touchdown peaks during the first four control intervals.
     for k in (0, 1):
         for t in np.flatnonzero(support[1:,k] & ~support[:-1,k])+1:
@@ -38,18 +67,31 @@ def stats(traces, direction):
             if end-t >= 4:
                 slip.append(np.linalg.norm(np.diff(pos[t:end,k],axis=0),axis=1).sum()*100)
     first = None
-    if direction=="up":
-        for level in range(-5,1):
-            touches = (levels[:,:2]==level) & support[:,:2]
-            hits = np.argwhere(touches[1:] & touches[:-1])
-            lead.append(int(hits[0,1]) if len(hits) and (len(hits)==1 or hits[1,0]!=hits[0,0]) else None)
-    else:
+    if direction=="down":
         lower = (levels[:,:2]==5) & loaded[:,:2]
         hits = np.argwhere(lower[:-3] & lower[1:-2] & lower[2:-1] & lower[3:])
         if len(hits):
             first = (int(hits[0,0])+4)*0.02
-    alt = sum(a!=b and a is not None and b is not None for a,b in zip(lead,lead[1:]))
-    return first, peak, slip, rear, total, alt
+    # Keep the historical ascent score. New gait metrics use pre-finish frames
+    # only, as in the offline gait analysis of the H and I trajectories.
+    active = slice(None, -1 if traces["ended"] else None)
+    front = slice(None) if direction == "up" else active
+    front_alt = alternations(support[front, :2], levels[front, :2], direction)
+    rear_alt = alternations(support[active, 2:], levels[active, 2:], direction)
+    same, steps = rear_steps(support[active], levels[active], inside[active])
+    inside = inside.copy()
+    if traces["ended"]:
+        inside[-1] = False
+    contact = support[inside]
+    diagonal = (contact.sum(1) == 2) & (contact[:, 0] == contact[:, 3])
+    counts = np.array([front_alt, rear_alt, same, steps, inside.sum(), diagonal.sum(),
+                       (~contact[:, 2:].any(1)).sum(), (~loaded[inside, 2:].any(1)).sum()])
+    return first, peak, slip, rear, total, counts
+
+
+def percent(num, denom):
+    return round(100 * float(num) / denom, 2) if denom else ""
+
 
 def pct(seq, p):
     return round(float(np.percentile(seq,p)),3) if len(seq) else ""
@@ -104,9 +146,14 @@ def evaluate(label, checkpoint, speed, cases, trials, device, seconds):
         ref=np.load(out/f"base_{speed}.npz")["start"]
         np.testing.assert_allclose(start,ref,atol=1e-5)
     np.savez_compressed(out/f"{label}_{speed}.npz",start=start,trace=trace)
+    yield from summarize(label, speed, cases, trials, start, trace)
+
+
+def summarize(label, speed, cases, trials, start, trace):
     for index,(direction,h) in enumerate(cases):
         firsts,peaks,slips=[],[],[]
-        total=rear=alt=passed=failed=timed=0
+        total=rear=passed=failed=timed=0
+        counts = np.zeros(8, dtype=np.int64)
         ids=np.flatnonzero(start[:,-1]==index)
         assert len(ids)==trials
         for j in ids:
@@ -120,7 +167,7 @@ def evaluate(label, checkpoint, speed, cases, trials, device, seconds):
                 passed+=int(not done[idx[0]])
             else:
                 timed+=1
-            t,p,s,r,all_f,n=stats(dict(x=a[:,0],support=a[:,3:7]>0,fz=a[:,7:11],
+            t,p,s,r,all_f,n=stats(dict(x=a[:,0],ended=bool(len(idx)),support=a[:,3:7]>0,fz=a[:,7:11],
                          max_fz=a[:,11:15],level=a[:,15:19],xy=a[:,19:].reshape(-1,4,2)),direction)
             if t is not None:
                 firsts.append(t)
@@ -128,22 +175,38 @@ def evaluate(label, checkpoint, speed, cases, trials, device, seconds):
             slips.extend(s)
             rear+=r
             total+=all_f
-            alt+=n
+            counts += n
+        alt, rear_alt, same, steps, frames, diagonal, off, unloaded = counts
         yield dict(group=label,speed=speed,direction=direction,height_cm=h,trials=trials,
                    passed=passed,terminated=failed,timeout=timed,
                    first_supported=len(firsts) if direction=="down" else "",
                    first_median_s=pct(firsts,50),front_peak_p90_N=pct(peaks,90),
                    loaded_travel_p90_cm=pct(slips,90),rear_pct=round(float(rear/total)*100,2) if total else "",
-                   alternations=alt if direction=="up" else "",
-                   possible_pairs=trials*5 if direction=="up" else "")
+                   alternations=alt, rear_alternations=rear_alt, possible_pairs=trials*5,
+                   rear_same_step_pct=percent(same, steps), rear_step_samples=steps,
+                   diagonal_only_pct=percent(diagonal, frames),
+                   rear_no_support_pct=percent(off, frames),
+                   rear_unloaded_pct=percent(unloaded, frames))
 if __name__=="__main__":
     e.configure_torch_backends()
     test="--test" in sys.argv
     groups = [("test" if test else "base", 0, original)]
     if not test:
-        for g in (sys.argv[1:] or ["H"]):
-            run = Path((out / f"{g}.path").read_text().strip())
-            for rounds in ((1000,) if g=="H" else (1000, 2000, 3000)):
+        requested = sys.argv[1:] or ["H"]
+        if "J" in requested or "M" in requested:
+            # Reuse H when available. Never retrain controls or overwrite the H/I results.
+            if "H" not in requested and (out/"H.path").is_file():
+                control = Path((out/"H.path").read_text().strip()) / "model_20900.pt"
+                if control.is_file():
+                    groups.append(("H", 1000, control))
+            pointers = out
+            out = out / "gait"
+            out.mkdir(exist_ok=True)
+        else:
+            pointers = out
+        for g in requested:
+            run = Path((pointers / f"{g}.path").read_text().strip())
+            for rounds in range(1000, RUNS[g][1]+1, 1000):
                 groups.append((g, rounds, run / f"model_{19900 + rounds}.pt"))
     for _, _, checkpoint in groups:
         if not checkpoint.is_file():
