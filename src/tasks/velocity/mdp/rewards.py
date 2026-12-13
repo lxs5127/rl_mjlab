@@ -998,7 +998,10 @@ class stair_foothold_reward(ManagerTermBase):
       self._double_step_valid = torch.zeros_like(self._target_valid)
     self._liftoff_tile = torch.full_like(self._target_tile, -1)
     self._liftoff_level = torch.zeros_like(self._target_tile)
+    self._allow_drop = params.get("hip_drop_allowance", 0.0)
     self._search_offsets = torch.linspace(-0.12, 0.12, 7, device=env.device)
+    if self._allow_drop:
+      self._search_offsets = torch.linspace(-0.20, 0.20, 11, device=env.device)
     self._handoff_steps: torch.Tensor | None = None
     self._rear_support_steps: torch.Tensor | None = None
     self._front_load_steps: torch.Tensor | None = None
@@ -1072,6 +1075,12 @@ class stair_foothold_reward(ManagerTermBase):
     candidates = nominal[:, None] + offsets
     tread = self._stairs.tread(candidates)
     delta_z = tread.height + self._foot_radius[feet, None] - hip_z[:, None]
+    if self._allow_drop:
+      # Account for possible hip lowering without extending the leg reach.
+      lower = tread.level == source.level[:, None] - 1
+      drop = (source.height[:, None] - tread.height).clamp(0, self._allow_drop)
+      anticipated = torch.minimum(hip_z[:, None], hip[:, 2:3] - drop)
+      delta_z = torch.where(lower, tread.height + self._foot_radius[feet, None] - anticipated, delta_z)
     reach_sq = (candidates - hip_xy[:, None]).square().sum(dim=-1) + delta_z.square()
     ahead = ((candidates - source_pos[:, None, :2]) * forward[:, None]).sum(dim=-1)
     feasible = (
@@ -1191,6 +1200,7 @@ class stair_foothold_reward(ManagerTermBase):
     double_step_max_height: float = 0.0,
     rear_support_scale: float = 0.0,
     rear_step_scale: float = 0.0,
+    hip_drop_allowance: float = 0.0,
   ) -> torch.Tensor:
     del sensor_name, asset_cfg, calf_sensor_name, support_sensor_name
     if self._stairs.edge_half_sizes is None:

@@ -40,7 +40,8 @@ class TrainConfig:
 
 
 def run_train(
-  task_id: str, cfg: TrainConfig, log_dir: Path, resume_path: Path | None = None
+  task_id: str, cfg: TrainConfig, log_dir: Path, resume_path: Path | None = None,
+  *, advance_resume_iteration: bool = False,
 ) -> None:
   if cfg.video and (cfg.video_interval <= 0 or cfg.video_length <= 0):
     raise ValueError("Video interval and length must be positive.")
@@ -114,6 +115,8 @@ def run_train(
     if resume_path is not None:
       print(f"[INFO]: Loading model checkpoint from: {resume_path}")
       runner.load(str(resume_path), map_location=device)
+      if advance_resume_iteration:
+        runner.current_learning_iteration += 1
 
     runner.learn(
       num_learning_iterations=cfg.agent.max_iterations, init_at_random_ep_len=True
