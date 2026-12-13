@@ -4,7 +4,7 @@ import os
 import sys
 import torch
 from train import TrainConfig, run_train
-from stair_variants import RUNS, apply_variant
+from stair_variants import RUNS, apply_variant, eval_rounds
 
 task = "Unitree-GO2-Rough"
 label = sys.argv[1]
@@ -32,6 +32,7 @@ log = root / (os.environ["RUN_STAMP"] + "_" + name)
 if sys.argv[2:] == ["check"]:
     assert ckpt.is_file() and not log.exists()
     print(label, cfg.env.scene.num_envs, agent.max_iterations, name,
+          "impact_threshold", cfg.env.rewards["stair_descent_foothold"].params.get("impact_threshold"),
           "stair_scale", cfg.env.rewards["foot_gait"].params["stair_scale"],
           "rear_step_scale", cfg.env.rewards["stair_descent_foothold"].params["rear_step_scale"])
 else:
@@ -39,7 +40,8 @@ else:
     log.mkdir(exist_ok=False)
     (Path("logs/go2_server") / f"{label}.path").write_text(str(log)+"\n")
     run_train(task, cfg, log, ckpt, advance_resume_iteration=True)
-    for step in range(20900, 19901+agent.max_iterations, 1000):
+    for rounds in eval_rounds(label):
+        step = 19900 + rounds
         checkpoint = log / f"model_{step}.pt"
         if not checkpoint.is_file():
             raise FileNotFoundError(checkpoint)

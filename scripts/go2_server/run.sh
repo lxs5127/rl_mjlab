@@ -12,14 +12,15 @@ case ${1:-} in
     all|eval|check) runs=(H I) ;;
     gait|gait-eval|gait-check) runs=(J M) ;;
     landing|landing-eval|landing-check) runs=(P Q) ;;
-    *) echo "Usage: bash scripts/go2_server/run.sh {all|eval|check|gait|gait-eval|gait-check|landing|landing-eval|landing-check}"; exit 2 ;;
+    long|long-eval|long-check) runs=(H2 P2 R) ;;
+    *) echo "Usage: bash scripts/go2_server/run.sh {all|eval|check|gait|gait-eval|gait-check|landing|landing-eval|landing-check|long|long-eval|long-check}"; exit 2 ;;
 esac
 for g in "${runs[@]}"; do
     python scripts/go2_server/train_group.py "$g" check
 done
 case $1 in
-    check|gait-check|landing-check) exit 0 ;;
-    all|gait|landing)
+    check|gait-check|landing-check|long-check) exit 0 ;;
+    all|gait|landing|long)
         for g in "${runs[@]}"; do
             python -u scripts/go2_server/train_group.py "$g" 2>&1 | tee "$out/$RUN_STAMP-$g.log"
         done ;;

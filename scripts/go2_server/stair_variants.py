@@ -1,10 +1,13 @@
-"""Single-variable experiments relative to the H control."""
+"""Server stair experiments."""
 import torch
 from mjlab.managers import RewardTermCfg, SceneEntityCfg
 from mjlab.managers.manager_base import ManagerTermBase
 from src.tasks.velocity.mdp.rewards import _PyramidStairs
 
 RUNS = {
+    "H2": ("server_H2_control_4096_3k", 3000),
+    "P2": ("server_P2_impact_4096_3k", 3000),
+    "R": ("server_R_impact_gait_4096_3k", 3000),
     "P": ("server_P_impact_4096_1k", 1000),
     "Q": ("server_Q_early_4096_1k", 1000),
     "H": ("server_H_control_4096_1k", 1000),
@@ -12,6 +15,12 @@ RUNS = {
     "J": ("server_J_gait_4096_1k", 1000),
     "M": ("server_M_rear_step_4096_1k", 1000),
 }
+
+LONG_GROUPS = {"H2", "P2", "R"}
+
+def eval_rounds(group):
+    interval = 500 if group in LONG_GROUPS else 1000
+    return range(interval, RUNS[group][1] + 1, interval)
 
 def heading(robot):
     yaw = robot.data.heading_w
@@ -55,9 +64,9 @@ class DescentCost(ManagerTermBase):
 def apply_variant(env, group):
     gait = env.rewards["foot_gait"]
     descent = env.rewards["stair_descent_foothold"]
-    gait.params.update(descent_hold_steps=0, stair_scale=1.0 if group == "J" else 0.4)
+    gait.params.update(descent_hold_steps=0, stair_scale=1.0 if group in ("J", "R") else 0.4)
     descent.params.update(support_slip_steps=0, rear_step_scale=1.0 if group == "M" else 0.2)
-    if group == "P":
+    if group in ("P", "P2", "R"):
         sensor = next(s for s in env.scene.sensors if s.name == "feet_ground_contact")
         sensor.history_length = env.decimation
         descent.params["impact_threshold"] = 300.0

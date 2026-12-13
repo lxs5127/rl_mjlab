@@ -7,7 +7,7 @@ import sys
 import numpy as np
 import torch
 import evaluate_go2_stairs as e
-from stair_variants import RUNS
+from stair_variants import LONG_GROUPS, eval_rounds
 
 out = Path("logs/go2_server").resolve()
 original = Path("logs/rsl_rl/go2_velocity/2026-12-10_18-25-59_rough_stairs_rear_step_18k/model_19900.pt")
@@ -201,7 +201,11 @@ if __name__=="__main__":
     if not test:
         requested = sys.argv[1:] or ["H"]
         landing = bool({"P", "Q"}.intersection(requested))
-        if landing or "J" in requested or "M" in requested:
+        if LONG_GROUPS.intersection(requested):
+            pointers = out
+            out = out / "long"
+            out.mkdir(exist_ok=True)
+        elif landing or "J" in requested or "M" in requested:
             # Reuse H when available. Never retrain controls or overwrite the H/I results.
             if "H" not in requested and (out/"H.path").is_file():
                 control = Path((out/"H.path").read_text().strip()) / "model_20900.pt"
@@ -214,7 +218,7 @@ if __name__=="__main__":
             pointers = out
         for g in requested:
             run = Path((pointers / f"{g}.path").read_text().strip())
-            for rounds in range(1000, RUNS[g][1]+1, 1000):
+            for rounds in eval_rounds(g):
                 groups.append((g, rounds, run / f"model_{19900 + rounds}.pt"))
     for _, _, checkpoint in groups:
         if not checkpoint.is_file():
