@@ -97,7 +97,7 @@ def pct(seq, p):
     return round(float(np.percentile(seq,p)),3) if len(seq) else ""
 
 @torch.inference_mode()
-def capture(env, wrapped, policy, cases, speed, seconds):
+def capture(env, wrapped, policy, cases, speed, seconds, edge_frames=None):
     term = env.reward_manager.get_term_cfg("stair_descent_foothold").func
     robot = env.scene["robot"]
     terrain=env.scene.terrain
@@ -116,6 +116,16 @@ def capture(env, wrapped, policy, cases, speed, seconds):
             sensor=env.scene["feet_ground_contact"].data
             f=sensor.force[:,term._support_order,2].abs()
             high=sensor.force_history[:,term._support_order,:,2].abs().amax(2)
+            if edge_frames is not None:
+                contact = env.scene["stair_foot_contact"]
+                data = contact.data
+                top = (data.found > 0) & (data.normal[..., 2] < -0.5)
+                distance = term._stairs.tread(data.pos[..., :2]).edge_distance
+                distance = distance.masked_fill(~top, 10.).unflatten(
+                    1, (-1, contact.cfg.num_slots)
+                ).amin(-1)[:, term._contact_order]
+                z = robot.data.site_pos_w[:, term._site_ids, 2]
+                edge_frames.append(torch.cat((distance, z), dim=1))
             frames.append(torch.cat(((p*route).sum(1,True),(p*lat).sum(1,True),
                     result[2].view(-1,1),term._was_supporting,f,high,
                     term._stairs.tread(foot).level,foot.flatten(1)),dim=1))
@@ -124,7 +134,43 @@ def capture(env, wrapped, policy, cases, speed, seconds):
     e.evaluate(env,Recorder(),policy,cases,speed,seconds)
     return initial,torch.stack(frames).cpu().numpy()
 
-def evaluate(label, checkpoint, speed, cases, trials, device, seconds):
+def edge_stats(trace, edge):
+    """Count loaded contacts and short edge contacts followed by rapid foot drops.
+
+    Events are per foot, not unique slips. Distances and heights are in metres.
+    """
+    count = near = entered = brief = rapid = windows = 0
+    for a, b in zip(trace.transpose(1, 0, 2), edge.transpose(1, 0, 2)):
+        stop = np.flatnonzero((a[:, 2] > 0) | ((a[:, 0] >= 3.5) & (abs(a[:, 1]) <= 1.5)))
+        n = int(stop[0]) if len(stop) else len(a)
+        for k in range(4):
+            support = a[:n, 3+k] > 0
+            for t in np.flatnonzero(support[1:] & ~support[:-1]) + 1:
+                if not 1.5 <= a[t, 0] < 3:
+                    continue
+                end = t + 1
+                while end < n and support[end]:
+                    end += 1
+                if not (a[t:end, 7+k] >= 15).any():
+                    continue
+                count += 1
+                if b[t, k] >= .04:
+                    entered += int((b[t:end, k] < .04).any())
+                    continue
+                near += 1
+                # Require all 7 subsequent frames (140 ms at 50 Hz).
+                if t + 8 <= n:
+                    windows += 1
+                    if end - t <= 2:
+                        brief += 1
+                        rapid += int(b[t+1:t+8, 4+k].min() < b[t, 4+k] - .10)
+    return dict(loaded_contacts=count, edge_contacts=near,
+                edge_contact_pct=percent(near, count), entered_edge_later=entered,
+                edge_full_windows=windows, brief_edge_contacts=brief,
+                brief_edge_drops=rapid, brief_drop_per_edge_pct=percent(rapid, windows))
+
+
+def evaluate(label, checkpoint, speed, cases, trials, device, seconds, *, edges=False):
     cfg=e.stairs_config(cases,speed,trials,seed)
     cfg.auto_reset=False
     sensor=next(s for s in cfg.scene.sensors if s.name=="feet_ground_contact")
@@ -137,7 +183,11 @@ def evaluate(label, checkpoint, speed, cases, trials, device, seconds):
         runner=e.load_runner_cls(e.TASK_ID)(wrapped,agent,device=device)
         runner.load(str(checkpoint),load_cfg={"actor":True},strict=True,map_location=device)
         policy=runner.get_inference_policy(device=device)
-        start,trace=capture(env,wrapped,policy,cases,speed,seconds)
+        edge_frames = [] if edges else None
+        start,trace=capture(env,wrapped,policy,cases,speed,seconds,edge_frames)
+        if edges:
+            edge = torch.stack(edge_frames).cpu().numpy()
+            assert np.isfinite(edge).all()
     finally:
         env.close()
     assert np.isfinite(trace).all()
@@ -145,8 +195,13 @@ def evaluate(label, checkpoint, speed, cases, trials, device, seconds):
     if label not in ("base","test"):
         ref=np.load(out/f"base_{speed}.npz")["start"]
         np.testing.assert_allclose(start,ref,atol=1e-5)
-    np.savez_compressed(out/f"{label}_{speed}.npz",start=start,trace=trace)
-    yield from summarize(label, speed, cases, trials, start, trace)
+    extra = {"edge_distance_and_foot_z": edge} if edges else {}
+    np.savez_compressed(out/f"{label}_{speed}.npz",start=start,trace=trace,**extra)
+    for i, row in enumerate(summarize(label, speed, cases, trials, start, trace)):
+        if edges:
+            mask = start[:, -1] == i
+            row.update(edge_stats(trace[:, mask], edge[:, mask]))
+        yield row
 
 
 def summarize(label, speed, cases, trials, start, trace):

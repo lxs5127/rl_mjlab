@@ -59,7 +59,7 @@ def evaluate(run, scratch):
             for speed in (0.8, 1.0, 0.4):
                 cases = ([("up", h) for h in (10, 12, 15, 20)] if speed == 1.0
                          else [(d, h) for h in (15, 20) for d in ("up", "down")])
-                for row in compare.evaluate(label, path, speed, cases, 30, "cuda:0", 12):
+                for row in compare.evaluate(label, path, speed, cases, 30, "cuda:0", 12, edges=True):
                     row["checkpoint"] = path.name
                     if writer is None:
                         writer = csv.DictWriter(f, fieldnames=list(row))
