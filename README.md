@@ -60,9 +60,28 @@ python scripts/train.py Unitree-GO2-Flat \
 
 Run `python scripts/list_envs.py` to list the Go2 tasks. Use `Unitree-GO2-Flat` for flat terrain or `Unitree-GO2-Rough` for rough terrain.
 
-`Unitree-GO2-Rough` assigns 35% each to ascending and descending stairs. Flat ground, waves, and random uneven ground each get 10%. Terrain difficulty still follows the curriculum.
+### Go2 Rough training
 
-- Training uses Weights & Biases (W&B) by default. Run `wandb login` before your first training run. To use TensorBoard, pass `--agent.logger=tensorboard` and view curves with `tensorboard --logdir logs/rsl_rl`.
+```bash
+python scripts/train.py Unitree-GO2-Rough
+```
+
+The Rough task defaults to 4096 environments, 18000 iterations, TensorBoard and a checkpoint every 100 iterations. It uses the R18 rewards, including a stair gait weight of 0.5 and an extra touchdown penalty above 300 N on the next lower tread. Terrain allocation is 40% ascending stairs, 40% descending stairs, 10% flat and 10% waves.
+
+The command above starts with random weights. To continue from a compatible checkpoint, supply the run directory name under `logs/rsl_rl/go2_velocity` and the checkpoint filename. For Rough, `--agent.max-iterations` counts additional iterations starting after the saved iteration.
+
+```bash
+python scripts/train.py Unitree-GO2-Rough --agent.resume True \
+  --agent.load-run RUN_NAME --agent.load-checkpoint model_1999.pt
+```
+
+Use `Unitree-GO2-Rough-Flat-Pretrain` for compatible flat pretraining. View logs with `tensorboard --logdir logs/rsl_rl`. Stair evaluation runs separately.
+
+```bash
+PYTHONPATH=.:scripts python scripts/go2_server/compare.py BASE.pt CANDIDATE.pt --output logs/stairs_comparison
+```
+
+Choose a new output directory for each comparison.
 
 > [!NOTE]
 > For more details, refer to the mjlab documentation:
@@ -79,7 +98,7 @@ Run `python scripts/list_envs.py` to list the Go2 tasks. Use `Unitree-GO2-Flat` 
 - `--env.terminations`: termination conditions for each episode
 - `--agent.seed`: random seed for reproducibility
 - `--agent.resume`: resume from the last saved checkpoint when enabled
-- `--agent.logger`: logging backend (`wandb` by default)
+- `--agent.logger`: logging backend (TensorBoard for Rough, W&B for flat tasks)
 - `--agent.algorithm`: reinforcement learning algorithm configuration (PPO, hyperparameters, etc.)
 
 **Training results are stored at**：`logs/rsl_rl/go2_velocity/<date_time>/model_<iteration>.pt`

@@ -2,15 +2,13 @@
 from dataclasses import asdict
 from pathlib import Path
 import csv
-import sys
+import argparse
 
 import numpy as np
 import torch
 import evaluate_go2_stairs as e
-from stair_variants import LONG_GROUPS, eval_rounds
 
 out = Path("logs/go2_server").resolve()
-original = Path("logs/rsl_rl/go2_velocity/2026-12-10_18-25-59_rough_stairs_rear_step_18k/model_19900.pt")
 seed = 42
 
 def alternations(support, levels, direction):
@@ -249,49 +247,38 @@ def summarize(label, speed, cases, trials, start, trace):
                    rear_no_support_pct=percent(off, frames),
                    rear_unloaded_pct=percent(unloaded, frames),
                    passed_stair_speed_mps=round(float(np.mean(speeds)),3) if speeds else "")
-if __name__=="__main__":
+
+
+def main():
+    global out
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("checkpoints", nargs="+", type=Path, help="Reference first")
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--trials", type=int, default=30)
+    args = parser.parse_args()
+    if args.trials < 1 or any(not p.is_file() for p in args.checkpoints):
+        parser.error("Provide existing checkpoint files and a positive trial count.")
+    out = args.output
+    out.mkdir(parents=True, exist_ok=False)
     e.configure_torch_backends()
-    test="--test" in sys.argv
-    groups = [("test" if test else "base", 0, original)]
-    if not test:
-        requested = sys.argv[1:] or ["H"]
-        landing = bool({"P", "Q"}.intersection(requested))
-        if LONG_GROUPS.intersection(requested):
-            pointers = out
-            out = out / "long"
-            out.mkdir(exist_ok=True)
-        elif landing or "J" in requested or "M" in requested:
-            # Reuse H when available. Never retrain controls or overwrite the H/I results.
-            if "H" not in requested and (out/"H.path").is_file():
-                control = Path((out/"H.path").read_text().strip()) / "model_20900.pt"
-                if control.is_file():
-                    groups.append(("H", 1000, control))
-            pointers = out
-            out = out / ("landing" if landing else "gait")
-            out.mkdir(exist_ok=True)
-        else:
-            pointers = out
-        for g in requested:
-            run = Path((pointers / f"{g}.path").read_text().strip())
-            for rounds in eval_rounds(g):
-                groups.append((g, rounds, run / f"model_{19900 + rounds}.pt"))
-    for _, _, checkpoint in groups:
-        if not checkpoint.is_file():
-            raise FileNotFoundError(checkpoint)
-    with (out/("test.csv" if test else "results.csv")).open("w",newline="") as fp:
-        writer=None
-        for group,rounds,path in groups:
-            label = f"{group}_{rounds}" if rounds else group
-            print(f"Evaluating {label}: {path}",flush=True)
-            for speed in ([0.8] if test else [0.4,0.8,1.0]):
-                cases=[("up",10),("up",12),("up",15),("up",20)] if speed==1. else [
-                    (direction,h) for h in [15,20] for direction in ["up","down"]]
-                for row in evaluate(label,path,speed,cases,1 if test else 30,
-                                    "cpu" if test else "cuda:0",12):
-                    row = dict(row, group=group, rounds=rounds, checkpoint=path.name)
+    with (out / "results.csv").open("w", newline="") as fp:
+        writer = None
+        for index, path in enumerate(args.checkpoints):
+            label = "base" if index == 0 else f"policy_{index}"
+            print(f"Evaluating {label}: {path}", flush=True)
+            for speed in (0.8, 1.0, 0.4):
+                cases = ([("up", h) for h in (10, 12, 15, 20)] if speed == 1.0
+                         else [(d, h) for h in (15, 20) for d in ("up", "down")])
+                for row in evaluate(label, path, speed, cases, args.trials,
+                                    args.device, 12, edges=True):
+                    row["checkpoint"] = str(path)
                     if writer is None:
-                        writer=csv.DictWriter(fp,fieldnames=list(row))
+                        writer = csv.DictWriter(fp, fieldnames=list(row))
                         writer.writeheader()
                     writer.writerow(row)
                     fp.flush()
-                    print("RESULT",row,flush=True)
+
+
+if __name__ == "__main__":
+    main()

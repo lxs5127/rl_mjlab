@@ -1,5 +1,7 @@
 # Go2 Rough 奖励清单
 
+当前正式训练使用 `python scripts/train.py Unitree-GO2-Rough`。原 R18 奖励已成为默认配置，楼梯步态权重 0.5，下楼触地峰值超过 300 N 时追加惩罚，后脚延迟和 8 帧防滑均关闭。下文为旧版本实验记录。
+
 2026-12-13，按代码版本 `66a58cf` 的 `Unitree-GO2-Rough` 训练配置整理。默认配置共 23 项，22 项权重非零，`base_height` 关闭。下文用服务器 H 组作对照，平地预训练不在此表内。
 
 ## 与 Unitree 原版的差异
@@ -136,6 +138,6 @@ I 组新增 `descent_reach`（−0.15），向前下楼时估算两条前腿到�
 
 ## 代码入口
 
-- [通用奖励与时间步](../src/tasks/velocity/velocity_env_cfg.py#L317) → [Go2 覆盖项](../src/tasks/velocity/config/go2/env_cfgs.py#L91) → [服务器训练入口](../scripts/go2_server/train_group.py#L13) → [实验组覆盖项](../scripts/go2_server/stair_variants.py#L53)
+- [通用奖励与时间步](../src/tasks/velocity/velocity_env_cfg.py#L317) → [Go2 覆盖项](../src/tasks/velocity/config/go2/env_cfgs.py#L91) → [正式训练入口](../scripts/train.py)
 - [通用足端奖励](../src/tasks/velocity/mdp/rewards.py#L148)、[步态与后脚延迟](../src/tasks/velocity/mdp/rewards.py#L452)、[后脚跟步](../src/tasks/velocity/mdp/rewards.py#L705)、[防滑分支](../src/tasks/velocity/mdp/rewards.py#L978)、[下楼复合项](../src/tasks/velocity/mdp/rewards.py#L1178)
 - [评测中冲击和承重的定义](../scripts/go2_server/compare.py#L44)、[非法接触终止](../src/tasks/velocity/mdp/terminations.py#L13)。外部依赖按本地 MJLab 1.6.0 的 `mjlab/managers/reward_manager.py` 和 `mjlab/envs/mdp/rewards.py` 核对。

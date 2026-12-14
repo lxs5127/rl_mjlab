@@ -53,9 +53,15 @@ def unitree_go2_rough_env_cfg(
     num_slots=1,
     track_air_time=True,
   )
+  if not flat_pretrain:
+    # Capture the peak vertical force across one policy step.
+    feet_ground_cfg.history_length = cfg.decimation
+    if not play:
+      cfg.scene.num_envs = 4096
   stair_foot_contact_cfg = replace(
     feet_ground_cfg,
     name="stair_foot_contact",
+    history_length=0,
     fields=("found", "pos", "normal"),
     reduce="maxforce",
     num_slots=2,
@@ -118,8 +124,8 @@ def unitree_go2_rough_env_cfg(
   gait_reward = cfg.rewards["foot_gait"]
   gait_reward.func = mdp.stair_scaled_feet_gait
   gait = gait_reward.params
-  gait["stair_scale"] = 0.4  # Effective weight 0.2 on stairs and 0.5 elsewhere.
-  gait["descent_hold_steps"] = 0 if flat_pretrain else 3
+  gait["stair_scale"] = 0.4 if flat_pretrain else 1.0
+  gait["descent_hold_steps"] = 0
   stance_time = gait["period"] * gait["threshold"]
   cfg.rewards["stair_foot_edge"] = RewardTermCfg(
     func=mdp.stair_foot_edge_cost,
@@ -197,7 +203,8 @@ def unitree_go2_rough_env_cfg(
       "support_sensor_name": feet_ground_cfg.name,
       "min_support_force": 15.0,
       "support_slip_scale": 0.02,
-      "support_slip_steps": 8,
+      "support_slip_steps": 8 if flat_pretrain else 0,
+      **({} if flat_pretrain else {"impact_threshold": 300.0}),
       "rear_step_scale": 0.2,
     },
   )

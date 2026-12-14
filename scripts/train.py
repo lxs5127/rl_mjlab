@@ -25,8 +25,6 @@ from src.tasks import list_go2_tasks
 class TrainConfig:
   env: ManagerBasedRlEnvCfg
   agent: RslRlBaseRunnerCfg
-  r18: bool = False
-  """Use the Go2 R18 rewards and resume at the next iteration."""
   video: bool = False
   video_length: int = 200
   video_interval: int = 2000
@@ -43,14 +41,7 @@ class TrainConfig:
 
 def run_train(
   task_id: str, cfg: TrainConfig, log_dir: Path, resume_path: Path | None = None,
-  *, advance_resume_iteration: bool = False,
 ) -> None:
-  if cfg.r18:
-    if task_id != "Unitree-GO2-Rough":
-      raise ValueError("--r18 requires Unitree-GO2-Rough")
-    from scripts.go2_server.stair_variants import apply_variant
-    apply_variant(cfg.env, "R")
-    advance_resume_iteration = True
   if cfg.video and (cfg.video_interval <= 0 or cfg.video_length <= 0):
     raise ValueError("Video interval and length must be positive.")
   rank = int(os.environ.get("RANK", "0"))
@@ -123,7 +114,8 @@ def run_train(
     if resume_path is not None:
       print(f"[INFO]: Loading model checkpoint from: {resume_path}")
       runner.load(str(resume_path), map_location=device)
-      if advance_resume_iteration:
+      # RSL-RL stores the last completed iteration.
+      if task_id == "Unitree-GO2-Rough":
         runner.current_learning_iteration += 1
 
     runner.learn(
