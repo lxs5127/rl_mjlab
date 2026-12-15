@@ -96,9 +96,18 @@ def pct(seq, p):
 
 @torch.inference_mode()
 def capture(env, wrapped, policy, cases, speed, seconds, edge_frames=None):
-    term = env.reward_manager.get_term_cfg("stair_descent_foothold").func
+    term = env.reward_manager.get_term_cfg("stair_foot_edge").func
     robot = env.scene["robot"]
-    terrain=env.scene.terrain
+    terrain = env.scene.terrain
+    sites = ("FR", "FL", "RR", "RL")
+    site_ids, _ = robot.find_sites(sites, preserve_order=True)
+
+    def foot_order(sensor):
+        names = [name.rsplit("/", 1)[-1] for name in sensor.primary_names]
+        return [names.index(f"{site}_foot_collision") for site in sites]
+
+    contact_order = foot_order(env.scene["stair_foot_contact"])
+    support_order = foot_order(env.scene["feet_ground_contact"])
     origins=env.scene.env_origins[:,:2].clone()
     start=robot.data.root_link_pos_w[:,:2]-origins
     route=torch.nn.functional.one_hot(start.abs().argmax(1),2)*start.sign()
@@ -110,10 +119,10 @@ def capture(env, wrapped, policy, cases, speed, seconds, edge_frames=None):
         def step(self,action):
             result=wrapped.step(action)
             p=robot.data.root_link_pos_w[:,:2]-origins
-            foot=robot.data.site_pos_w[:,term._site_ids,:2]
+            foot=robot.data.site_pos_w[:,site_ids,:2]
             sensor=env.scene["feet_ground_contact"].data
-            f=sensor.force[:,term._support_order,2].abs()
-            high=sensor.force_history[:,term._support_order,:,2].abs().amax(2)
+            f=sensor.force[:,support_order,2].abs()
+            high=sensor.force_history[:,support_order,:,2].abs().amax(2)
             if edge_frames is not None:
                 contact = env.scene["stair_foot_contact"]
                 data = contact.data
@@ -121,11 +130,11 @@ def capture(env, wrapped, policy, cases, speed, seconds, edge_frames=None):
                 distance = term._stairs.tread(data.pos[..., :2]).edge_distance
                 distance = distance.masked_fill(~top, 10.).unflatten(
                     1, (-1, contact.cfg.num_slots)
-                ).amin(-1)[:, term._contact_order]
-                z = robot.data.site_pos_w[:, term._site_ids, 2]
+                ).amin(-1)[:, contact_order]
+                z = robot.data.site_pos_w[:, site_ids, 2]
                 edge_frames.append(torch.cat((distance, z), dim=1))
             frames.append(torch.cat(((p*route).sum(1,True),(p*lat).sum(1,True),
-                    result[2].view(-1,1),term._was_supporting,f,high,
+                    result[2].view(-1,1),term._was_supporting[:, contact_order],f,high,
                     term._stairs.tread(foot).level,foot.flatten(1)),dim=1))
             return result
     initial=torch.cat((start,robot.data.root_link_quat_w,terrain.terrain_types[:,None]),dim=1).cpu().numpy()

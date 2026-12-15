@@ -30,7 +30,7 @@ def config(group, out, smoke=False):
     from dataclasses import replace
     from mjlab.terrains.config import ROUGH_TERRAINS_CFG
     from mjlab.envs import mdp as env_mdp
-    from mjlab.managers import TerminationTermCfg
+    from mjlab.managers import RewardTermCfg, SceneEntityCfg, TerminationTermCfg
     from train import TrainConfig
     from src.tasks.velocity import mdp
 
@@ -75,21 +75,31 @@ def config(group, out, smoke=False):
     next(s for s in env.scene.sensors if s.name == "feet_ground_contact").history_length = 0
 
     rewards = env.rewards
-    rewards.pop("lin_vel_z", None)
-    for term in ("base_height", "stair_ascent_foothold", "stair_descent_foothold"):
-        del rewards[term]
-    velocity = rewards["track_linear_velocity"]
-    velocity.func = mdp.track_linear_velocity
-    velocity.weight = 1.0
-    velocity.params.pop("descent_scale")
-    velocity.params["z_error_weight"] = 2.0
+    # These terms belong to the historical A/B/C experiment only.
     rewards["body_orientation_l2"].params["roll_only"] = False
-    rewards["pose"].weight = 1.0
+    rewards["pose"].params["moving_joint_suffix"] = "_hip_joint"
+    env.terminations.pop("calf2_contact")
+    rewards["calf2_collision"] = RewardTermCfg(
+        func=mdp.self_collision_cost, weight=-0.1,
+        params={"sensor_name": "calf2_ground_touch", "force_threshold": 10.0},
+    )
+    sites = ("FR", "FL", "RR", "RL")
+    for key, direction, geom, lookahead, margin in (
+        ("stair_ascent_clearance", "up", "foot", .08, .02),
+        ("stair_descent_calf_clearance", "down", "calf2", .10, .015),
+    ):
+        rewards[key] = RewardTermCfg(
+            func=mdp.stair_swing_clearance_cost, weight=-.2,
+            params={
+                "sensor_name": "stair_foot_contact", "command_name": "twist",
+                "asset_cfg": SceneEntityCfg(
+                    "robot", site_names=sites, preserve_order=True,
+                    geom_names=tuple(f"{foot}_{geom}_collision" for foot in sites),
+                ),
+                "direction": direction, "lookahead": lookahead, "clearance_margin": margin,
+            },
+        )
     gait = rewards["foot_gait"]
-    gait.func = mdp.feet_gait
-    gait.params.pop("stair_scale")
-    gait.params.pop("descent_hold_steps")
-    rewards["stair_ascent_clearance"].params["lookahead"] = .08
     edge = rewards["stair_foot_edge"]
     if group == "C":
         edge.params["stance_time"] = gait.params["period"] * gait.params["threshold"]

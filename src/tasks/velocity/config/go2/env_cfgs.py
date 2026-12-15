@@ -54,7 +54,7 @@ def unitree_go2_rough_env_cfg(
     track_air_time=True,
   )
   if not flat_pretrain:
-    # Capture the peak vertical force across one policy step.
+    # Keep peak force history for stair evaluation.
     feet_ground_cfg.history_length = cfg.decimation
     if not play:
       cfg.scene.num_envs = 4096
@@ -74,7 +74,7 @@ def unitree_go2_rough_env_cfg(
       entity="robot",
       # Grab all collision geoms...
       pattern=r".*_collision\d*$",
-      # Exclude feet and the distal calf geoms handled by the reward.
+      # Feet may touch terrain. Distal calf contacts terminate separately for logging.
       exclude=geom_names + calf2_geom_names,
     ),
     secondary=ContactMatch(mode="body", pattern="terrain"),
@@ -94,122 +94,21 @@ def unitree_go2_rough_env_cfg(
     nonfoot_ground_cfg,
     calf2_ground_cfg,
   )
-  # Track XY separately from body-frame Z velocity in both stages.
-  velocity_reward = cfg.rewards["track_linear_velocity"]
-  velocity_reward.weight = 1.5
-  velocity_reward.params["z_error_weight"] = 0.0
-  cfg.rewards["lin_vel_z"] = RewardTermCfg(func=mdp.lin_vel_z_l2, weight=-1.0)
-  cfg.rewards["pose"].params["moving_joint_suffix"] = "_hip_joint"
-  cfg.rewards["body_orientation_l2"].params["roll_only"] = False
+  # Use upstream rewards, allowing pitch on rough terrain only.
   if not flat_pretrain:
-    velocity_reward.func = mdp.stair_scaled_linear_velocity
-    velocity_reward.params["descent_scale"] = 1.0
-    cfg.rewards["pose"].weight = 1.0
-  cfg.rewards["base_height"] = RewardTermCfg(
-    func=mdp.base_height_over_support,
-    weight=0.0,
-    params={
-      "sensor_name": feet_ground_cfg.name,
-      "asset_cfg": SceneEntityCfg("robot", site_names=site_names, preserve_order=True),
-      "target_height": 0.27,
-      "support_force_threshold": 1.0,
-    },
-  )
-  cfg.rewards["calf2_collision"] = RewardTermCfg(
-    func=mdp.self_collision_cost,
-    weight=-0.1,
-    params={
-      "sensor_name": calf2_ground_cfg.name,
-      "force_threshold": contact_force_threshold,
-    },
-  )
-  gait_reward = cfg.rewards["foot_gait"]
-  gait_reward.func = mdp.stair_scaled_feet_gait
-  gait = gait_reward.params
-  gait["stair_scale"] = 0.4 if flat_pretrain else 1.0
-  gait["descent_hold_steps"] = 0
-  stance_time = gait["period"] * gait["threshold"]
-  cfg.rewards["stair_foot_edge"] = RewardTermCfg(
-    func=mdp.stair_foot_edge_cost,
-    weight=-0.5,
-    params={
-      "sensor_name": stair_foot_contact_cfg.name,
-      "command_name": "twist",
-      "edge_margin": 0.04,
-      "stance_time": stance_time,
-    },
-  )
-  cfg.rewards["stair_ascent_clearance"] = RewardTermCfg(
-    func=mdp.stair_swing_clearance_cost,
-    weight=-0.2,
-    params={
-      "sensor_name": stair_foot_contact_cfg.name,
-      "command_name": "twist",
-      "asset_cfg": SceneEntityCfg(
-        "robot", site_names=site_names, geom_names=geom_names, preserve_order=True
-      ),
-      "direction": "up",
-      "lookahead": 0.12,
-      "clearance_margin": 0.02,
-    },
-  )
-  cfg.rewards["stair_descent_calf_clearance"] = RewardTermCfg(
-    func=mdp.stair_swing_clearance_cost,
-    weight=-0.2,
-    params={
-      "sensor_name": stair_foot_contact_cfg.name,
-      "command_name": "twist",
-      "asset_cfg": SceneEntityCfg(
-        "robot", site_names=site_names, geom_names=calf2_geom_names, preserve_order=True
-      ),
-      "direction": "down",
-      "lookahead": 0.10,
-      "clearance_margin": 0.015,
-    },
-  )
-  ascent_foothold = RewardTermCfg(
-    func=mdp.stair_foothold_reward,
-    weight=0.2,
-    params={
-      "sensor_name": stair_foot_contact_cfg.name,
-      "command_name": "twist",
-      "asset_cfg": SceneEntityCfg(
-        "robot",
-        body_names=tuple(f"{foot}_thigh" for foot in foot_names),
-        site_names=site_names,
-        geom_names=geom_names,
-        preserve_order=True,
-      ),
-      "direction": "up",
-      "edge_margin": cfg.rewards["stair_foot_edge"].params["edge_margin"],
-      "swing_time": gait["period"] - stance_time,
-      "stance_time": stance_time,
-      "max_leg_reach": 0.39,
-      "landing_radius": 0.10,
-    },
-  )
-  cfg.rewards["stair_ascent_foothold"] = replace(
-    ascent_foothold,
-    params={**ascent_foothold.params, "double_step_max_height": 0.20},
-  )
-  cfg.rewards["stair_descent_foothold"] = replace(
-    ascent_foothold,
-    params={
-      **ascent_foothold.params,
-      "direction": "down",
-      "calf_sensor_name": calf2_ground_cfg.name,
-      "calf_force_threshold": contact_force_threshold,
-      "approach_height": 0.06,
-      "max_touchdown_speed": 0.25,
-      "support_steps": 4,
-      "support_sensor_name": feet_ground_cfg.name,
-      "min_support_force": 15.0,
-      "support_slip_scale": 0.02,
-      "support_slip_steps": 8 if flat_pretrain else 0,
-      **({} if flat_pretrain else {"impact_threshold": 300.0}),
-      "rear_step_scale": 0.2,
-    },
-  )
+    cfg.rewards["body_orientation_l2"].params["roll_only"] = True
+    gait = cfg.rewards["foot_gait"].params
+    stance_time = gait["period"] * gait["threshold"]
+    cfg.rewards["stair_foot_edge"] = RewardTermCfg(
+      func=mdp.stair_foot_edge_cost,
+      weight=-0.5,
+      params={
+        "sensor_name": stair_foot_contact_cfg.name,
+        "command_name": "twist",
+        "edge_margin": 0.04,
+        "stance_time": stance_time,
+      },
+    )
 
   if cfg.scene.terrain is not None and cfg.scene.terrain.terrain_generator is not None:
     generator = cfg.scene.terrain.terrain_generator
@@ -270,6 +169,13 @@ def unitree_go2_rough_env_cfg(
       "force_threshold": contact_force_threshold,
     },
   )
+  cfg.terminations["calf2_contact"] = TerminationTermCfg(
+    func=mdp.illegal_contact,
+    params={
+      "sensor_name": calf2_ground_cfg.name,
+      "force_threshold": contact_force_threshold,
+    },
+  )
   if not play:
     # Reset affected worlds before invalid observations reach the policy.
     cfg.terminations["nan_detection"] = TerminationTermCfg(func=envs_mdp.nan_detection)
@@ -327,17 +233,6 @@ def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   del cfg.observations["critic"].terms["height_scan"]
   cfg.observations["critic"].terms["foot_height"].params.pop("sensor_name", None)
   cfg.rewards["foot_clearance"].params.pop("height_sensor_name", None)
-  cfg.rewards["track_linear_velocity"].params.pop("z_error_weight")
-  cfg.rewards["track_linear_velocity"].weight = 1.0
-  cfg.rewards.pop("lin_vel_z")
-  cfg.rewards["pose"].params.pop("moving_joint_suffix")
-  cfg.rewards["body_orientation_l2"].params.pop("roll_only")
-  cfg.rewards.pop("base_height")
-  cfg.rewards.pop("stair_foot_edge")
-  cfg.rewards.pop("stair_ascent_clearance")
-  cfg.rewards.pop("stair_descent_calf_clearance")
-  cfg.rewards.pop("stair_ascent_foothold")
-  cfg.rewards.pop("stair_descent_foothold")
 
   # Disable terrain curriculum (not present in play mode since rough clears all).
   cfg.curriculum.pop("terrain_levels", None)
