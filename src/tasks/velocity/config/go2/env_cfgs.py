@@ -268,6 +268,9 @@ def unitree_go2_rough_env_cfg(
       "force_threshold": contact_force_threshold,
     },
   )
+  if not play:
+    # Reset affected worlds before invalid observations reach the policy.
+    cfg.terminations["nan_detection"] = TerminationTermCfg(func=envs_mdp.nan_detection)
 
   # Apply play mode overrides.
   if play:
