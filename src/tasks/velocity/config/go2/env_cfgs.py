@@ -102,7 +102,7 @@ def unitree_go2_rough_env_cfg(
   if not flat_pretrain:
     velocity_reward.func = mdp.stair_scaled_linear_velocity
     velocity_reward.params["descent_scale"] = 1.0
-    cfg.rewards["pose"].weight = 0.6
+    cfg.rewards["pose"].weight = 1.0
   cfg.rewards["base_height"] = RewardTermCfg(
     func=mdp.base_height_over_support,
     weight=0.0,
