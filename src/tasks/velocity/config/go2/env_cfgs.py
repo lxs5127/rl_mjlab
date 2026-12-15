@@ -94,10 +94,12 @@ def unitree_go2_rough_env_cfg(
     nonfoot_ground_cfg,
     calf2_ground_cfg,
   )
-  # Share XYZ tracking and roll/pitch penalties across both training stages.
+  # Track XY separately from body-frame Z velocity in both stages.
   velocity_reward = cfg.rewards["track_linear_velocity"]
   velocity_reward.weight = 1.5
-  velocity_reward.params["z_error_weight"] = 2.0
+  velocity_reward.params["z_error_weight"] = 0.0
+  cfg.rewards["lin_vel_z"] = RewardTermCfg(func=mdp.lin_vel_z_l2, weight=-1.0)
+  cfg.rewards["pose"].params["moving_joint_suffix"] = "_hip_joint"
   cfg.rewards["body_orientation_l2"].params["roll_only"] = False
   if not flat_pretrain:
     velocity_reward.func = mdp.stair_scaled_linear_velocity
@@ -327,6 +329,8 @@ def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   cfg.rewards["foot_clearance"].params.pop("height_sensor_name", None)
   cfg.rewards["track_linear_velocity"].params.pop("z_error_weight")
   cfg.rewards["track_linear_velocity"].weight = 1.0
+  cfg.rewards.pop("lin_vel_z")
+  cfg.rewards["pose"].params.pop("moving_joint_suffix")
   cfg.rewards["body_orientation_l2"].params.pop("roll_only")
   cfg.rewards.pop("base_height")
   cfg.rewards.pop("stair_foot_edge")

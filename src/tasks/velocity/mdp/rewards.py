@@ -1452,6 +1452,14 @@ class variable_posture:
 
     _, joint_names = asset.find_joints(cfg.params["asset_cfg"].joint_names)
 
+    self.moving_ids = None
+    suffix = cfg.params.get("moving_joint_suffix")
+    if suffix:
+      ids = [i for i, name in enumerate(joint_names) if name.endswith(suffix)]
+      if not ids:
+        raise ValueError(f"No pose joints match suffix {suffix!r}")
+      self.moving_ids = torch.tensor(ids, device=env.device)
+
     _, _, std_standing = resolve_matching_names_values(
       data=cfg.params["std_standing"],
       list_of_strings=joint_names,
@@ -1482,6 +1490,7 @@ class variable_posture:
     command_name: str,
     walking_threshold: float = 0.5,
     running_threshold: float = 1.5,
+    moving_joint_suffix: str | None = None,
   ) -> torch.Tensor:
     del std_standing, std_walking, std_running  # Unused.
 
@@ -1509,7 +1518,13 @@ class variable_posture:
     desired_joint_pos = self.default_joint_pos[:, asset_cfg.joint_ids]
     error_squared = torch.square(current_joint_pos - desired_joint_pos)
 
-    return torch.exp(-torch.mean(error_squared / (std**2), dim=1))
+    normalized = error_squared / std.square()
+    cost = normalized.mean(dim=1)
+    if self.moving_ids is not None:
+      # Average over selected joints only, keeping the original standing pose.
+      moving_cost = normalized.index_select(1, self.moving_ids).mean(dim=1)
+      cost = torch.where(total_speed >= walking_threshold, moving_cost, cost)
+    return torch.exp(-cost)
 
 
 def stand_still(
