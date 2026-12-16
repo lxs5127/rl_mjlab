@@ -35,7 +35,7 @@ train_rough() {
 
 checkpoints=()
 if [[ "$mode" == single ]]; then
-  train_rough rough False
+  train_rough rough True
 else
   baseline=logs/rsl_rl/go2_velocity/2026-12-16_01-12-32_server_rough18k_20261216_003953_1443/model_19999.pt
   if [[ -s "$baseline" ]]; then

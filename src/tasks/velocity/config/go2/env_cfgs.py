@@ -102,7 +102,7 @@ def unitree_go2_rough_env_cfg(
       "force_threshold": contact_force_threshold,
     },
   )
-  cfg.rewards["body_orientation_l2"].params["roll_only"] = False
+  cfg.rewards["body_orientation_l2"].params["roll_only"] = not flat_pretrain
   if not flat_pretrain:
     gait = cfg.rewards["foot_gait"].params
     stance_time = gait["period"] * gait["threshold"]
