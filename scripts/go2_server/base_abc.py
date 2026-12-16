@@ -78,11 +78,6 @@ def config(group, out, smoke=False):
     # These terms belong to the historical A/B/C experiment only.
     rewards["body_orientation_l2"].params["roll_only"] = False
     rewards["pose"].params["moving_joint_suffix"] = "_hip_joint"
-    env.terminations.pop("calf2_contact")
-    rewards["calf2_collision"] = RewardTermCfg(
-        func=mdp.self_collision_cost, weight=-0.1,
-        params={"sensor_name": "calf2_ground_touch", "force_threshold": 10.0},
-    )
     sites = ("FR", "FL", "RR", "RL")
     for key, direction, geom, lookahead, margin in (
         ("stair_ascent_clearance", "up", "foot", .08, .02),

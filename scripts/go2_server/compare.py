@@ -265,6 +265,8 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--trials", type=int, default=30)
+    parser.add_argument("--ablation", action="store_true",
+                        help="Test both directions at 0.8 m/s from 10 to 20 cm.")
     args = parser.parse_args()
     if args.trials < 1 or any(not p.is_file() for p in args.checkpoints):
         parser.error("Provide existing checkpoint files and a positive trial count.")
@@ -276,9 +278,11 @@ def main():
         for index, path in enumerate(args.checkpoints):
             label = "base" if index == 0 else f"policy_{index}"
             print(f"Evaluating {label}: {path}", flush=True)
-            for speed in (0.8, 1.0, 0.4):
+            for speed in ((0.8,) if args.ablation else (0.8, 1.0, 0.4)):
                 cases = ([("up", h) for h in (10, 12, 15, 20)] if speed == 1.0
                          else [(d, h) for h in (15, 20) for d in ("up", "down")])
+                if args.ablation:
+                    cases = [(d, h) for h in (10, 12, 13, 15, 20) for d in ("up", "down")]
                 for row in evaluate(label, path, speed, cases, args.trials,
                                     args.device, 12, edges=True):
                     row["checkpoint"] = str(path)

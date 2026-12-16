@@ -1,5 +1,10 @@
 #!/bin/bash
 set -euo pipefail
+mode=${1:-single}
+if [[ "$mode" != single && "$mode" != ablation ]]; then
+  echo "Usage: bash $0 [single|ablation]" >&2
+  exit 2
+fi
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MUJOCO_GL=egl
 tag=$(date +%Y%m%d_%H%M%S)_$$
 out="logs/go2_server/$tag"
@@ -14,8 +19,33 @@ python scripts/train.py Unitree-GO2-Rough-Flat-Pretrain "${common[@]}" --agent.r
 shopt -s nullglob
 runs=(logs/rsl_rl/go2_velocity/*_server_flat2k_"$tag")
 [[ ${#runs[@]} == 1 && -s "${runs[0]}/model_1999.pt" ]]
-echo "$(date -Is) Starting rough from ${runs[0]}/model_1999.pt"
-python scripts/train.py Unitree-GO2-Rough "${common[@]}" --agent.resume True --agent.load-run "${runs[0]##*/}" --agent.load-checkpoint model_1999.pt --agent.max-iterations 18000 --agent.run-name "server_rough18k_$tag" --env.sim.nan-guard.output-dir "$out/nan_rough" 2>&1 | tee "$out/rough.log" >&3
-rough=(logs/rsl_rl/go2_velocity/*_server_rough18k_"$tag")
-[[ ${#rough[@]} == 1 && -s "${rough[0]}/model_19999.pt" ]]
-echo "$(date -Is) Completed ${rough[0]}/model_19999.pt"
+train_rough() {
+  local name=$1 roll_only=$2
+  echo "$(date -Is) Starting $name from ${runs[0]}/model_1999.pt (roll_only=$roll_only)"
+  python scripts/train.py Unitree-GO2-Rough "${common[@]}" \
+    --agent.resume True --agent.load-run "${runs[0]##*/}" --agent.load-checkpoint model_1999.pt \
+    --agent.max-iterations 18000 --agent.run-name "server_${name}18k_$tag" \
+    --env.rewards.body-orientation-l2.params.roll-only "$roll_only" \
+    --env.sim.nan-guard.output-dir "$out/nan_$name" 2>&1 | tee "$out/$name.log" >&3
+  local matches=(logs/rsl_rl/go2_velocity/*_server_"${name}18k_$tag")
+  [[ ${#matches[@]} == 1 && -s "${matches[0]}/model_19999.pt" ]] || return 1
+  checkpoints+=("${matches[0]}/model_19999.pt")
+  echo "$(date -Is) Completed ${matches[0]}/model_19999.pt"
+}
+
+checkpoints=()
+if [[ "$mode" == single ]]; then
+  train_rough rough False
+else
+  baseline=logs/rsl_rl/go2_velocity/2026-12-16_01-12-32_server_rough18k_20261216_003953_1443/model_19999.pt
+  if [[ -s "$baseline" ]]; then
+    checkpoints+=("$baseline")
+  else
+    echo "Previous checkpoint unavailable. Evaluating the two new policies only."
+  fi
+  train_rough soft_free_pitch True
+  train_rough soft_pitch False
+  PYTHONPATH=".:scripts${PYTHONPATH:+:$PYTHONPATH}" python scripts/go2_server/compare.py \
+    "${checkpoints[@]}" --ablation --trials 60 --output "$out/eval" 2>&1 | tee "$out/eval.log" >&3
+  echo "Results saved to $out/eval/results.csv"
+fi

@@ -74,7 +74,7 @@ def unitree_go2_rough_env_cfg(
       entity="robot",
       # Grab all collision geoms...
       pattern=r".*_collision\d*$",
-      # Feet may touch terrain. Distal calf contacts terminate separately for logging.
+      # Feet may touch terrain. Distal calf contacts receive a separate soft penalty.
       exclude=geom_names + calf2_geom_names,
     ),
     secondary=ContactMatch(mode="body", pattern="terrain"),
@@ -94,9 +94,16 @@ def unitree_go2_rough_env_cfg(
     nonfoot_ground_cfg,
     calf2_ground_cfg,
   )
-  # Use upstream rewards, allowing pitch on rough terrain only.
+  cfg.rewards["calf2_collision"] = RewardTermCfg(
+    func=mdp.self_collision_cost,
+    weight=-0.1,
+    params={
+      "sensor_name": calf2_ground_cfg.name,
+      "force_threshold": contact_force_threshold,
+    },
+  )
+  cfg.rewards["body_orientation_l2"].params["roll_only"] = False
   if not flat_pretrain:
-    cfg.rewards["body_orientation_l2"].params["roll_only"] = True
     gait = cfg.rewards["foot_gait"].params
     stance_time = gait["period"] * gait["threshold"]
     cfg.rewards["stair_foot_edge"] = RewardTermCfg(
@@ -166,13 +173,6 @@ def unitree_go2_rough_env_cfg(
     func=mdp.illegal_contact,
     params={
       "sensor_name": nonfoot_ground_cfg.name,
-      "force_threshold": contact_force_threshold,
-    },
-  )
-  cfg.terminations["calf2_contact"] = TerminationTermCfg(
-    func=mdp.illegal_contact,
-    params={
-      "sensor_name": calf2_ground_cfg.name,
       "force_threshold": contact_force_threshold,
     },
   )

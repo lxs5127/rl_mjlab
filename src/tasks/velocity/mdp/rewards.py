@@ -594,9 +594,9 @@ class stair_foot_edge_cost(ManagerTermBase):
     local_xy, _, col, on_stairs = self._stairs.locate(data.pos[..., :2])
     delta = local_xy.abs().unsqueeze(-2) - edges[col]
     edge_distance = _box_signed_distance(delta).abs().amin(dim=-1)
-    penalty = (1.0 - edge_distance / edge_margin).clamp(0, 1)
-    penalty = torch.where(support & on_stairs, penalty, 0.0)
-    per_foot = penalty.unflatten(1, (-1, slots)).amax(dim=-1)
+    # Count each supporting foot once anywhere inside the edge margin.
+    near_edge = support & on_stairs & (edge_distance < edge_margin)
+    per_foot = near_edge.unflatten(1, (-1, slots)).any(dim=-1)
 
     command = env.command_manager.get_command(command_name)
     assert command is not None
