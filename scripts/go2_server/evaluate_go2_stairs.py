@@ -2,6 +2,7 @@
 
 import argparse
 import math
+import sys
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -17,9 +18,12 @@ from mjlab.tasks.registry import load_env_cfg, load_rl_cfg, load_runner_cls
 from mjlab.utils.lab_api.math import quat_from_euler_xyz, quat_mul
 from mjlab.utils.torch import configure_torch_backends
 from mjlab.viewer import NativeMujocoViewer
-from play import load_saved_agent_config
 
 import src.tasks  # noqa: F401
+
+# Also allow running this file directly from the repository root.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from play import load_saved_agent_config  # noqa: E402
 
 TASK_ID = "Unitree-GO2-Rough"
 START_FORWARD_MIN = 0.60
@@ -29,6 +33,16 @@ START_YAW_JITTER = math.radians(10.0)
 FINISH_DISTANCE = 3.5
 LANE_HALF_WIDTH = 1.5
 STAIR_TYPES = {"up": "pyramid_stairs_inv", "down": "pyramid_stairs"}
+
+
+def stairs_task_id(checkpoint: Path) -> str:
+  """Use B2 inputs only for B2 policies. Also support copied checkpoint folders."""
+  config = checkpoint.parent / "params" / "env.yaml"
+  if config.is_file():
+    is_b2 = "foot_positions_b:" in config.read_text()
+  else:
+    is_b2 = "_server_b2_" in checkpoint.parent.name
+  return "Unitree-GO2-B2-Rough" if is_b2 else TASK_ID
 
 
 def reset_stair_start(
@@ -56,9 +70,10 @@ def reset_stair_start(
 
 
 def stairs_config(
-  cases: list[tuple[str, float]], speed: float, trials: int, seed: int
+  cases: list[tuple[str, float]], speed: float, trials: int, seed: int,
+  *, task_id: str = TASK_ID,
 ) -> ManagerBasedRlEnvCfg:
-  cfg = load_env_cfg(TASK_ID, play=True)
+  cfg = load_env_cfg(task_id, play=True)
   cfg.seed = seed
   cfg.scene.num_envs = trials * len(cases)
   cfg.events.pop("randomize_terrain", None)
@@ -236,8 +251,9 @@ def main() -> None:
     parser.error("--seed must be in [0, 2**32).")
 
   configure_torch_backends()
-  runner_cfg = load_saved_agent_config(checkpoint, asdict(load_rl_cfg(TASK_ID)))
-  runner_cls = load_runner_cls(TASK_ID) or MjlabOnPolicyRunner
+  task_id = stairs_task_id(checkpoint)
+  runner_cfg = load_saved_agent_config(checkpoint, asdict(load_rl_cfg(task_id)))
+  runner_cls = load_runner_cls(task_id) or MjlabOnPolicyRunner
   cases = [
     (direction, height)
     for height in dict.fromkeys(args.heights_cm)
@@ -245,7 +261,7 @@ def main() -> None:
   ]
   print(f"Checkpoint: {checkpoint}\nSeed: {seed}", flush=True)
   for speed in dict.fromkeys(args.speeds):
-    cfg = stairs_config(cases, speed, 1 if args.watch else args.trials, seed)
+    cfg = stairs_config(cases, speed, 1 if args.watch else args.trials, seed, task_id=task_id)
     cfg.auto_reset = bool(args.watch)
     env = ManagerBasedRlEnv(cfg=cfg, device=args.device)
     try:

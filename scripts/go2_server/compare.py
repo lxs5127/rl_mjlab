@@ -6,7 +6,10 @@ import argparse
 
 import numpy as np
 import torch
-import evaluate_go2_stairs as e
+if __package__:
+    from . import evaluate_go2_stairs as e
+else:
+    import evaluate_go2_stairs as e
 
 out = Path("logs/go2_server").resolve()
 seed = 42
@@ -178,16 +181,17 @@ def edge_stats(trace, edge):
 
 
 def evaluate(label, checkpoint, speed, cases, trials, device, seconds, *, edges=False):
-    cfg=e.stairs_config(cases,speed,trials,seed)
+    task_id = e.stairs_task_id(checkpoint)
+    cfg=e.stairs_config(cases,speed,trials,seed,task_id=task_id)
     cfg.auto_reset=False
     sensor=next(s for s in cfg.scene.sensors if s.name=="feet_ground_contact")
     sensor.history_length=cfg.decimation
     env=e.ManagerBasedRlEnv(cfg=cfg,device=device)
     try:
         assert abs(env.step_dt-.02)<1e-6
-        agent=e.load_saved_agent_config(checkpoint,asdict(e.load_rl_cfg(e.TASK_ID)))
+        agent=e.load_saved_agent_config(checkpoint,asdict(e.load_rl_cfg(task_id)))
         wrapped=e.RslRlVecEnvWrapper(env,clip_actions=agent["clip_actions"])
-        runner=e.load_runner_cls(e.TASK_ID)(wrapped,agent,device=device)
+        runner=e.load_runner_cls(task_id)(wrapped,agent,device=device)
         runner.load(str(checkpoint),load_cfg={"actor":True},strict=True,map_location=device)
         policy=runner.get_inference_policy(device=device)
         edge_frames = [] if edges else None

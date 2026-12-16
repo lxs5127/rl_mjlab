@@ -6,6 +6,7 @@ from mjlab.envs import ManagerBasedRlEnvCfg
 from mjlab.envs import mdp as envs_mdp
 from mjlab.managers import RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from mjlab.managers.event_manager import EventTermCfg
+from mjlab.managers.observation_manager import ObservationTermCfg
 from mjlab.sensor import ContactMatch, ContactSensorCfg, RayCastSensorCfg
 from src.assets.robots import (
   get_go2_robot_cfg,
@@ -244,4 +245,132 @@ def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
     twist_cmd.ranges.lin_vel_y = (-0.5, 0.5)
     twist_cmd.ranges.ang_vel_z = (-0.5, 0.5)
 
+  return cfg
+
+
+def unitree_go2_b2_env_cfg(
+  play: bool = False, *, flat_pretrain: bool = False
+) -> ManagerBasedRlEnvCfg:
+  """Dec 10 rear-step training with 16 extra actor inputs in both stages."""
+  cfg = unitree_go2_rough_env_cfg(play=play, flat_pretrain=flat_pretrain)
+  site_names = ("FR", "FL", "RR", "RL")
+  geom_names = tuple(f"{foot}_foot_collision" for foot in site_names)
+  calf2_geom_names = tuple(f"{foot}_calf2_collision" for foot in site_names)
+  actor = cfg.observations["actor"].terms
+  actor["foot_contact"] = ObservationTermCfg(
+    func=mdp.ordered_foot_contact,
+    params={"sensor_name": "feet_ground_contact", "geom_names": geom_names},
+  )
+  actor["foot_positions_b"] = ObservationTermCfg(
+    func=mdp.foot_positions_b,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", site_names=site_names, preserve_order=True),
+    },
+  )
+
+  # The Dec 10 Rough run resumed the Dec 9 flat checkpoint.
+  if flat_pretrain and not play:
+    cfg.curriculum["command_vel"].params["max_forward_speed"] = 1.0
+  cfg.rewards["track_linear_velocity"].params["z_error_weight"] = 0.0
+  if not flat_pretrain:
+    cfg.rewards["track_linear_velocity"].weight = 1.5
+    cfg.rewards["body_orientation_l2"].params["roll_only"] = True
+    cfg.rewards["pose"].weight = 0.6
+  cfg.rewards["lin_vel_z"] = RewardTermCfg(func=mdp.lin_vel_z_l2, weight=-1.0)
+  cfg.rewards["base_height"] = RewardTermCfg(
+    func=mdp.base_height_over_support,
+    weight=0.0,
+    params={
+      "sensor_name": "feet_ground_contact",
+      "asset_cfg": SceneEntityCfg("robot", site_names=site_names, preserve_order=True),
+      "target_height": 0.27,
+      "support_force_threshold": 1.0,
+    },
+  )
+  gait_reward = cfg.rewards["foot_gait"]
+  gait_reward.func = mdp.stair_scaled_feet_gait
+  gait = gait_reward.params
+  gait["stair_scale"] = 0.4  # Effective weight 0.2 on stairs and 0.5 elsewhere.
+  stance_time = gait["period"] * gait["threshold"]
+  cfg.rewards["stair_foot_edge"] = RewardTermCfg(
+    func=mdp.stair_foot_edge_cost,
+    weight=-0.5,
+    params={
+      "sensor_name": "stair_foot_contact",
+      "command_name": "twist",
+      "edge_margin": 0.04,
+      "graded": True,
+      "stance_time": stance_time,
+    },
+  )
+  cfg.rewards["stair_ascent_clearance"] = RewardTermCfg(
+    func=mdp.stair_swing_clearance_cost,
+    weight=-0.2,
+    params={
+      "sensor_name": "stair_foot_contact",
+      "command_name": "twist",
+      "asset_cfg": SceneEntityCfg(
+        "robot", site_names=site_names, geom_names=geom_names, preserve_order=True
+      ),
+      "direction": "up",
+      "lookahead": 0.08 if flat_pretrain else 0.12,
+      "clearance_margin": 0.02,
+    },
+  )
+  cfg.rewards["stair_descent_calf_clearance"] = RewardTermCfg(
+    func=mdp.stair_swing_clearance_cost,
+    weight=-0.2,
+    params={
+      "sensor_name": "stair_foot_contact",
+      "command_name": "twist",
+      "asset_cfg": SceneEntityCfg(
+        "robot", site_names=site_names, geom_names=calf2_geom_names, preserve_order=True
+      ),
+      "direction": "down",
+      "lookahead": 0.10,
+      "clearance_margin": 0.015,
+    },
+  )
+  ascent_foothold = RewardTermCfg(
+    func=mdp.stair_foothold_reward,
+    weight=0.2,
+    params={
+      "sensor_name": "stair_foot_contact",
+      "command_name": "twist",
+      "asset_cfg": SceneEntityCfg(
+        "robot",
+        body_names=tuple(f"{foot}_thigh" for foot in site_names),
+        site_names=site_names,
+        geom_names=geom_names,
+        preserve_order=True,
+      ),
+      "direction": "up",
+      "edge_margin": cfg.rewards["stair_foot_edge"].params["edge_margin"],
+      "swing_time": gait["period"] - stance_time,
+      "stance_time": stance_time,
+      "max_leg_reach": 0.39,
+      "landing_radius": 0.10,
+    },
+  )
+  cfg.rewards["stair_ascent_foothold"] = ascent_foothold
+  cfg.rewards["stair_descent_foothold"] = replace(
+    ascent_foothold,
+    params={
+      **ascent_foothold.params,
+      "direction": "down",
+      "calf_sensor_name": "calf2_ground_touch",
+      "calf_force_threshold": cfg.rewards["calf2_collision"].params["force_threshold"],
+      "approach_height": 0.06,
+      "max_touchdown_speed": 0.25,
+      "support_steps": 4,
+      "support_sensor_name": "feet_ground_contact",
+      "min_support_force": 15.0,
+    },
+  )
+
+  if not flat_pretrain:
+    ascent_foothold.params["double_step_max_height"] = 0.20
+    cfg.rewards["stair_descent_foothold"].params.update(
+      support_slip_scale=0.02, rear_step_scale=0.2
+    )
   return cfg

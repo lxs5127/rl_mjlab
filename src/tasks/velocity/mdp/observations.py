@@ -5,8 +5,11 @@ from typing import TYPE_CHECKING
 import torch
 
 from mjlab.entity import Entity
+from mjlab.managers.manager_base import ManagerTermBase
+from mjlab.managers.observation_manager import ObservationTermCfg
 from mjlab.managers.scene_entity_config import SceneEntityCfg
 from mjlab.sensor import ContactSensor
+from mjlab.utils.lab_api.math import quat_apply_inverse
 
 if TYPE_CHECKING:
   from mjlab.envs import ManagerBasedRlEnv
@@ -40,6 +43,32 @@ def foot_contact(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
   sensor_data = sensor.data
   assert sensor_data.found is not None
   return (sensor_data.found > 0).float()
+
+
+class ordered_foot_contact(ManagerTermBase):
+  """Binary contacts in actor foot order, independent of MJCF geom order."""
+
+  def __init__(self, cfg: ObservationTermCfg, env: ManagerBasedRlEnv):
+    super().__init__(env)
+    sensor: ContactSensor = env.scene[cfg.params["sensor_name"]]
+    names = [name.rsplit("/", 1)[-1] for name in sensor.primary_names]
+    indices = [names.index(name) for name in cfg.params["geom_names"]]
+    self._order = torch.tensor(indices, device=env.device)
+
+  def __call__(
+    self, env: ManagerBasedRlEnv, sensor_name: str, geom_names: tuple[str, ...]
+  ) -> torch.Tensor:
+    del geom_names
+    return foot_contact(env, sensor_name).index_select(1, self._order)
+
+
+def foot_positions_b(env: ManagerBasedRlEnv, asset_cfg: SceneEntityCfg) -> torch.Tensor:
+  """Foot site XYZ in metres relative to the base, expressed in its body frame."""
+  robot: Entity = env.scene[asset_cfg.name]
+  data = robot.data
+  offsets = data.site_pos_w[:, asset_cfg.site_ids] - data.root_link_pos_w[:, None]
+  quat = data.root_link_quat_w[:, None].expand(-1, offsets.shape[1], -1)
+  return quat_apply_inverse(quat, offsets).flatten(1)
 
 
 def foot_contact_forces(env: ManagerBasedRlEnv, sensor_name: str) -> torch.Tensor:
