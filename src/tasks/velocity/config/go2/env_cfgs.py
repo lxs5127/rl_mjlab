@@ -248,26 +248,14 @@ def unitree_go2_flat_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   return cfg
 
 
-def unitree_go2_b2_env_cfg(
-  play: bool = False, *, flat_pretrain: bool = False
+def _rear_step_env_cfg(
+  play: bool, *, flat_pretrain: bool
 ) -> ManagerBasedRlEnvCfg:
-  """Dec 10 rear-step training with 16 extra actor inputs in both stages."""
+  """Shared Dec 10 rear-step rewards and curriculum."""
   cfg = unitree_go2_rough_env_cfg(play=play, flat_pretrain=flat_pretrain)
   site_names = ("FR", "FL", "RR", "RL")
   geom_names = tuple(f"{foot}_foot_collision" for foot in site_names)
   calf2_geom_names = tuple(f"{foot}_calf2_collision" for foot in site_names)
-  actor = cfg.observations["actor"].terms
-  actor["foot_contact"] = ObservationTermCfg(
-    func=mdp.ordered_foot_contact,
-    params={"sensor_name": "feet_ground_contact", "geom_names": geom_names},
-  )
-  actor["foot_positions_b"] = ObservationTermCfg(
-    func=mdp.foot_positions_b,
-    params={
-      "asset_cfg": SceneEntityCfg("robot", site_names=site_names, preserve_order=True),
-    },
-  )
-
   # The Dec 10 Rough run resumed the Dec 9 flat checkpoint.
   if flat_pretrain and not play:
     cfg.curriculum["command_vel"].params["max_forward_speed"] = 1.0
@@ -373,4 +361,33 @@ def unitree_go2_b2_env_cfg(
     cfg.rewards["stair_descent_foothold"].params.update(
       support_slip_scale=0.02, rear_step_scale=0.2
     )
+  return cfg
+
+
+def unitree_go2_b2_env_cfg(
+  play: bool = False, *, flat_pretrain: bool = False
+) -> ManagerBasedRlEnvCfg:
+  """Dec 10 rear-step training with 16 extra actor inputs in both stages."""
+  cfg = _rear_step_env_cfg(play, flat_pretrain=flat_pretrain)
+  site_names = ("FR", "FL", "RR", "RL")
+  geom_names = tuple(f"{foot}_foot_collision" for foot in site_names)
+  actor = cfg.observations["actor"].terms
+  actor["foot_contact"] = ObservationTermCfg(
+    func=mdp.ordered_foot_contact,
+    params={"sensor_name": "feet_ground_contact", "geom_names": geom_names},
+  )
+  actor["foot_positions_b"] = ObservationTermCfg(
+    func=mdp.foot_positions_b,
+    params={
+      "asset_cfg": SceneEntityCfg("robot", site_names=site_names, preserve_order=True),
+    },
+  )
+
+  return cfg
+
+
+def unitree_go2_ref_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
+  """Keep the 234-input Dec 10 actor and use reference tracking during training."""
+  cfg = _rear_step_env_cfg(play, flat_pretrain=False)
+  cfg.rewards["stair_descent_foothold"].params["reference_scale"] = 0.5
   return cfg

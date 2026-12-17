@@ -115,7 +115,7 @@ def run_train(
       print(f"[INFO]: Loading model checkpoint from: {resume_path}")
       runner.load(str(resume_path), map_location=device)
       # RSL-RL stores the last completed iteration.
-      if task_id in ("Unitree-GO2-Rough", "Unitree-GO2-B2-Rough"):
+      if task_id in ("Unitree-GO2-Rough", "Unitree-GO2-B2-Rough", "Unitree-GO2-Descent-Ref"):
         runner.current_learning_iteration += 1
 
     runner.learn(

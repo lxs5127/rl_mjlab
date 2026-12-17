@@ -931,6 +931,75 @@ class _DescentSupportSlip:
     return cost, finished_distance, starts.float().sum(dim=-1)
 
 
+class _DescentReference:
+  """A training-only swing reference, independent of the landing reward targets."""
+
+  def __init__(self, env, sites, duration: float):
+    self.dt = env.step_dt
+    self.duration = duration
+    self.distances = torch.linspace(0.04, 0.56, 14, device=env.device)
+    self.rear = torch.tensor([s in ("RR", "RL") for s in sites], device=env.device)
+    shape = (env.num_envs, len(sites))
+    self.age = torch.zeros(shape, device=env.device)
+    self.active = torch.zeros_like(self.age, dtype=torch.bool)
+    self.start = torch.zeros((*shape, 3), device=env.device)
+    self.goal = torch.zeros_like(self.start)
+
+  def plan(self, ids, feet, source, pos, forward, hip_xy, hip_z, stairs,
+           radius, margin, reach):
+    # Use the commanded direction, but search the next tread independently of
+    # the original mid-stance target. Allow the hip to descend up to one riser.
+    xy = pos[:, None, :2] + forward[:, None] * self.distances[None, :, None]
+    tread = stairs.tread(xy)
+    drop = source.height[:, None] - tread.height
+    z = tread.height + radius[feet, None]
+    planar_sq = (xy - hip_xy[:, None]).square().sum(-1)
+    dz = (hip_z[:, None] - z - drop).clamp_min(0)
+    valid = (
+      source.valid[:, None] & tread.valid & (tread.tile == source.tile[:, None])
+      & (tread.level == source.level[:, None] - 1) & (drop > 0)
+      & (tread.edge_distance >= margin) & (planar_sq + dz.square() <= reach**2)
+    )
+    # Prefer safe positions near the projected hip at touchdown.
+    pick = planar_sq.masked_fill(~valid, torch.inf).argmin(-1)
+    rows = torch.arange(len(ids), device=ids.device)
+    self.start[ids, feet] = pos
+    self.start[ids, feet, 2] = source.height + radius[feet]
+    self.goal[ids, feet, :2] = xy[rows, pick]
+    self.goal[ids, feet, 2] = z[rows, pick]
+    self.age[ids, feet] = 0
+    self.active[ids, feet] = valid.any(-1)
+
+  def cost(self, env, swing, foot, vz, over_lower, landing_speed):
+    self.active &= swing
+    self.age.add_(self.dt)
+    self.active &= self.age <= 1.25 * self.duration
+    u = (self.age / self.duration).clamp(max=1.0)
+    # Cubic Bezier with zero endpoint speeds. Move the rear paw forward
+    # early, leaving time to lower it. Never pull a leading paw backwards.
+    t = (u / 0.8).clamp(max=1.0)
+    path = self.goal[..., :2] - self.start[..., :2]
+    direction = torch.nn.functional.normalize(path, dim=-1)
+    advance = ((foot[..., :2] - self.start[..., :2]) * direction).sum(-1)
+    ref = path.norm(dim=-1) * t.square() * (3 - 2 * t)
+    lag = ((ref - advance) / 0.10).clamp(0, 1).square()
+    # Brake the front paw over the lower surface. The speed envelope falls
+    # to the existing touchdown limit over the final 10 cm.
+    gap = (foot[..., 2] - self.goal[..., 2]).clamp_min(0)
+    limit = (landing_speed**2 + 2 * 12.0 * gap).sqrt()
+    excess = ((-vz - limit) / 1.5).clamp(0, 1).square()
+    rear = self.active & self.rear
+    front = self.active & ~self.rear & over_lower & (gap < 0.10)
+    rear_cost = torch.where(rear, lag, 0.0).sum(-1)
+    front_cost = torch.where(front, excess, 0.0).sum(-1)
+    log = env.extras["log"]
+    log["Metrics/stair_descent/ref_rear_active"] = rear.float().sum(-1).mean()
+    log["Metrics/stair_descent/ref_front_active"] = front.float().sum(-1).mean()
+    log["Metrics/stair_descent/ref_rear_cost"] = rear_cost.mean()
+    log["Metrics/stair_descent/ref_front_cost"] = front_cost.mean()
+    return rear_cost + front_cost
+
+
 class stair_foothold_reward(ManagerTermBase):
   """Reward supported landings on reachable stair treads."""
 
@@ -1004,6 +1073,11 @@ class stair_foothold_reward(ManagerTermBase):
       self._double_step_valid = torch.zeros_like(self._target_valid)
     self._liftoff_tile = torch.full_like(self._target_tile, -1)
     self._liftoff_level = torch.zeros_like(self._target_tile)
+    self._reference = None
+    if params.get("reference_scale", 0.0) > 0:
+      if params["direction"] != "down" or params.get("approach_height", 0) <= 0:
+        raise ValueError("Swing references require the stair descent approach term.")
+      self._reference = _DescentReference(env, asset_cfg.site_names, params["swing_time"])
     self._allow_drop = params.get("hip_drop_allowance", 0.0)
     self._search_offsets = torch.linspace(-0.12, 0.12, 7, device=env.device)
     if self._allow_drop:
@@ -1050,6 +1124,9 @@ class stair_foothold_reward(ManagerTermBase):
       self._front_load_steps[ids] = 0
     if self._rear_step is not None:
       self._rear_step.reset(ids)
+    if self._reference is not None:
+      self._reference.active[ids] = False
+      self._reference.age[ids] = 0
 
   def _plan(
     self,
@@ -1076,6 +1153,11 @@ class stair_foothold_reward(ManagerTermBase):
     hip_xy = hip[:, :2] + velocity * swing_time
     hip_z = hip[:, 2] + self._robot.data.root_link_lin_vel_w[env_ids, 2] * swing_time
     # Place the nominal foot beneath the predicted hip at mid-stance.
+    if self._reference is not None:
+      self._reference.plan(
+        env_ids, feet, source, source_pos, forward, hip_xy, hip[:, 2],
+        self._stairs, self._foot_radius, edge_margin, max_leg_reach,
+      )
     nominal = hip_xy + velocity * (0.5 * stance_time)
     offsets = self._search_offsets[None, :, None] * forward[:, None]
     candidates = nominal[:, None] + offsets
@@ -1208,6 +1290,7 @@ class stair_foothold_reward(ManagerTermBase):
     rear_step_scale: float = 0.0,
     hip_drop_allowance: float = 0.0,
     impact_threshold: float = 0.0,
+    reference_scale: float = 0.0,
   ) -> torch.Tensor:
     del sensor_name, asset_cfg, calf_sensor_name, support_sensor_name
     if self._stairs.edge_half_sizes is None:
@@ -1430,6 +1513,17 @@ class stair_foothold_reward(ManagerTermBase):
       ).sum(dim=-1)
       env.extras["log"]["Metrics/stair_descent/approach_cost"] = approach_cost.mean()
       env.extras["log"]["Metrics/stair_descent/stable_landings"] = landings.mean()
+      if self._reference is not None:
+        over_lower = (
+          observed.valid & (observed.tile == self._liftoff_tile)
+          & (observed.level == self._liftoff_level - 1)
+        )
+        cost = self._reference.cost(
+          env, eligible & ~supporting, foot,
+          self._robot.data.site_lin_vel_w[:, self._site_ids, 2],
+          over_lower, max_touchdown_speed,
+        )
+        landing_score = landing_score - reference_scale * cost
       return landing_score - approach_cost
     return landing_score
 

@@ -6,6 +6,7 @@ from src.tasks.velocity.rl import VelocityOnPolicyRunner
 from .env_cfgs import (
   unitree_go2_b2_env_cfg,
   unitree_go2_flat_env_cfg,
+  unitree_go2_ref_env_cfg,
   unitree_go2_rough_env_cfg,
 )
 from .rl_cfg import unitree_go2_ppo_runner_cfg
@@ -55,3 +56,16 @@ for _flat, _task in (
     ),
     runner_cls=VelocityOnPolicyRunner,
   )
+
+register_mjlab_task(
+  task_id="Unitree-GO2-Descent-Ref",
+  env_cfg=unitree_go2_ref_env_cfg(),
+  play_env_cfg=unitree_go2_ref_env_cfg(play=True),
+  rl_cfg=replace(
+    unitree_go2_ppo_runner_cfg(),
+    max_iterations=2000,
+    logger="tensorboard",
+    upload_model=False,
+  ),
+  runner_cls=VelocityOnPolicyRunner,
+)
