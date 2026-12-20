@@ -52,6 +52,15 @@ def terrain_levels_vel(
 
   # Robots that walked far enough progress to harder terrains.
   move_up = distance > terrain_generator.size[0] / 2
+  if "descent_complete" in env.termination_manager.active_terms:
+    # The bottom apron starts before half the tile width. A successful
+    # truncation there must not be demoted for ending a short episode.
+    move_up |= env.termination_manager.get_term("descent_complete")[env_ids]
+    column = env.termination_manager.get_term_cfg("descent_complete").func.column
+    on_descent = (terrain.terrain_types[env_ids] == column) & (
+      env.scene.env_origins[env_ids, 2] > 1e-6
+    )
+    move_up &= ~(on_descent & env.termination_manager.terminated[env_ids])
 
   # Robots that walked less than half of their required distance go to simpler
   # terrains.

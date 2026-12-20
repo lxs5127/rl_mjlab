@@ -42,7 +42,10 @@ def unitree_go2_rough_env_cfg(
   site_names = ("FR", "FL", "RR", "RL")
   configure_foot_height_sensor(cfg, site_names)
   geom_names = tuple(f"{name}_foot_collision" for name in foot_names)
-  calf2_geom_names = tuple(f"{name}_calf2_collision" for name in foot_names)
+  calf_geoms = {
+    segment: tuple(f"{name}_{segment}_collision" for name in foot_names)
+    for segment in ("calf1", "calf2")
+  }
   contact_force_threshold = 10.0
 
   feet_ground_cfg = ContactSensorCfg(
@@ -75,8 +78,8 @@ def unitree_go2_rough_env_cfg(
       entity="robot",
       # Grab all collision geoms...
       pattern=r".*_collision\d*$",
-      # Feet may touch terrain. Distal calf contacts receive a separate soft penalty.
-      exclude=geom_names + calf2_geom_names,
+      # Feet may touch terrain. Both calf segments are penalized separately.
+      exclude=geom_names + calf_geoms["calf1"] + calf_geoms["calf2"],
     ),
     secondary=ContactMatch(mode="body", pattern="terrain"),
     fields=("found", "force"),
@@ -84,25 +87,26 @@ def unitree_go2_rough_env_cfg(
     num_slots=1,
     history_length=4,
   )
-  calf2_ground_cfg = replace(
-    nonfoot_ground_cfg,
-    name="calf2_ground_touch",
-    primary=ContactMatch(mode="geom", pattern=calf2_geom_names, entity="robot"),
-  )
   cfg.scene.sensors = (cfg.scene.sensors or ()) + (
     feet_ground_cfg,
     stair_foot_contact_cfg,
     nonfoot_ground_cfg,
-    calf2_ground_cfg,
   )
-  cfg.rewards["calf2_collision"] = RewardTermCfg(
-    func=mdp.self_collision_cost,
-    weight=-0.1,
-    params={
-      "sensor_name": calf2_ground_cfg.name,
-      "force_threshold": contact_force_threshold,
-    },
-  )
+  for segment, names in calf_geoms.items():
+    calf_sensor = replace(
+      nonfoot_ground_cfg,
+      name=f"{segment}_ground_touch",
+      primary=ContactMatch(mode="geom", pattern=names, entity="robot"),
+    )
+    cfg.scene.sensors += (calf_sensor,)
+    cfg.rewards[f"{segment}_collision"] = RewardTermCfg(
+      func=mdp.self_collision_cost,
+      weight=-0.1,
+      params={
+        "sensor_name": calf_sensor.name,
+        "force_threshold": contact_force_threshold,
+      },
+    )
   cfg.rewards["body_orientation_l2"].params["roll_only"] = not flat_pretrain
   if not flat_pretrain:
     gait = cfg.rewards["foot_gait"].params
@@ -389,5 +393,55 @@ def unitree_go2_b2_env_cfg(
 def unitree_go2_ref_env_cfg(play: bool = False) -> ManagerBasedRlEnvCfg:
   """Keep the 234-input Dec 10 actor and use reference tracking during training."""
   cfg = _rear_step_env_cfg(play, flat_pretrain=False)
-  cfg.rewards["stair_descent_foothold"].params["reference_scale"] = 0.5
+  cfg.rewards["stair_descent_foothold"].params.update(
+    reference_scale=0.5, reference_front_enabled=True
+  )
+  return cfg
+
+
+def unitree_go2_descent_reset_env_cfg() -> ManagerBasedRlEnvCfg:
+  """Continue local 30 mm clearance training with more full descents."""
+  cfg = unitree_go2_ref_env_cfg()
+  terrain = cfg.scene.terrain
+  assert terrain is not None and terrain.terrain_generator is not None
+  types = terrain.terrain_generator.sub_terrains
+  types["pyramid_stairs"].proportion = 0.60
+  types["pyramid_stairs_inv"].proportion = 0.20
+  for name in ("pyramid_stairs", "pyramid_stairs_inv"):
+    types[name].step_height_range = (0.0, 0.10)
+  cfg.scene.num_envs = 1024
+  cfg.curriculum["command_vel"].params["max_forward_speed"] = 1.2
+  cfg.rewards["stair_descent_calf_clearance"].params["clearance_margin"] = 0.03
+  cfg.rewards["stair_descent_foothold"].params.update(
+    reference_front_enabled=False, rear_riser_margin=0.0, rear_swing_3d=False,
+    rear_retouch_scale=0.0, rear_support_scale=0.0, landing_riser_margin=0.0,
+    approach_riser_margin=0.0,
+  )
+  cfg.terminations["descent_complete"] = TerminationTermCfg(
+    func=mdp.descent_complete,
+    params={"sensor_name": "stair_foot_contact", "terrain_name": "pyramid_stairs"},
+    time_out=True,
+  )
+  return cfg
+
+
+def unitree_go2_c15_env_cfg(
+  play: bool = False, *, flat_pretrain: bool = False
+) -> ManagerBasedRlEnvCfg:
+  """Train the 234-input C policy from flat ground up to 15 cm stairs."""
+  if flat_pretrain:
+    cfg = _rear_step_env_cfg(play, flat_pretrain=True)
+  else:
+    cfg = unitree_go2_ref_env_cfg(play=True) if play else unitree_go2_descent_reset_env_cfg()
+    terrain = cfg.scene.terrain
+    assert terrain is not None and terrain.terrain_generator is not None
+    for name in ("pyramid_stairs", "pyramid_stairs_inv"):
+      terrain.terrain_generator.sub_terrains[name].step_height_range = (0.0, 0.15)
+    cfg.rewards["stair_descent_calf_clearance"].params["clearance_margin"] = 0.03
+    cfg.rewards["stair_descent_foothold"].params.update(
+      reference_front_enabled=False, rear_riser_margin=0.06, rear_swing_3d=True,
+      rear_retouch_scale=0.5, landing_riser_margin=0.10,
+    )
+  if not play:
+    cfg.scene.num_envs = 4096
   return cfg

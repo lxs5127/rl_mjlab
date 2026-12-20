@@ -379,6 +379,16 @@ class _PyramidStairs:
     local_xy = (grid_xy - tile - 0.5) * self.tile_size
     return local_xy, row, col, in_grid & self.has_stairs[row, col]
 
+  def higher_riser_distance(self, xy: torch.Tensor) -> torch.Tensor:
+    """Distance to the uphill side of a tread, excluding its downhill lip."""
+    assert self.edge_half_sizes is not None
+    local_xy, _, col, valid = self.locate(xy)
+    delta = local_xy.abs().unsqueeze(-2) - self.edge_half_sizes[col]
+    distance = _box_signed_distance(delta)
+    # A higher box is inside the edge on pyramids and outside on inverted ones.
+    gap = torch.where(self.inverted[col].unsqueeze(-1), -distance, distance)
+    return gap.masked_fill((gap < 0) | ~valid.unsqueeze(-1), torch.inf).amin(-1)
+
   def tread(self, xy: torch.Tensor) -> _StairTread:
     assert self.edge_half_sizes is not None
     local_xy, row, col, valid = self.locate(xy)
@@ -711,7 +721,9 @@ class stair_swing_clearance_cost(ManagerTermBase):
 class _DescentRearStep:
   """Track one rear foot following a front foot onto a lower tread."""
 
-  def __init__(self, env: ManagerBasedRlEnv, front: list[int], rear: list[int]):
+  def __init__(self, env: ManagerBasedRlEnv, front: list[int], rear: list[int],
+               landing_riser_margin: float = 0.0):
+    self.landing_riser_margin = landing_riser_margin
     self.front = front
     self.rear = rear
     self.step_dt = env.step_dt
@@ -775,6 +787,8 @@ class _DescentRearStep:
       & (surface.edge_distance >= edge_margin)
       & (reach_sq <= max_leg_reach**2)
     )
+    if self.landing_riser_margin > 0:
+      valid &= stairs.higher_riser_distance(candidates) >= self.landing_riser_margin
     # Prefer the point closest to the same-side front foot, on the next lower tread.
     preference = torch.where(valid, self.samples, -1.0)
     best, indices = preference.max(dim=-1)
@@ -931,14 +945,65 @@ class _DescentSupportSlip:
     return cost, finished_distance, starts.float().sum(dim=-1)
 
 
+def _smooth_step(t: torch.Tensor) -> torch.Tensor:
+  t = t.clamp(0, 1)
+  return t.square() * (3 - 2 * t)
+
+
+def _rear_swing_height(
+  start_z: torch.Tensor,
+  goal_z: torch.Tensor,
+  phase: torch.Tensor,
+  clearance: torch.Tensor,
+  margin: float,
+) -> torch.Tensor:
+  """Foot-centre height. Permit descent only as the paw clears the upper riser."""
+  # C-4500 on 10 cm stairs: peak lift ~3 cm at ~30% of the swing.
+  lift = 0.03 * _smooth_step(phase / 0.30)
+  lower = _smooth_step((phase - 0.30) / 0.70)
+  lower = lower * _smooth_step(clearance / margin)
+  return torch.lerp(start_z + lift, goal_z, lower)
+
+
+class _RearRetouch:
+  """Detect brief loaded taps on the departure tread after a short lift."""
+
+  def __init__(self, env):
+    self.window = max(1, round(0.04 / env.step_dt))
+    self.duration = torch.zeros((env.num_envs, 2), dtype=torch.long, device=env.device)
+    self.loaded = torch.zeros_like(self.duration, dtype=torch.bool)
+
+  def reset(self, ids):
+    self.duration[ids] = 0
+    self.loaded[ids] = False
+
+  def update(self, start, supporting, force_ok, moving):
+    # Count once at release. A sustained recovery step incurs no penalty.
+    tap = (self.duration > 0) & ~supporting & self.loaded & moving
+    tracking = (start | (self.duration > 0)) & supporting & moving
+    self.duration.add_(1).masked_fill_(~tracking, 0)
+    self.duration.masked_fill_(self.duration > self.window, 0)
+    self.loaded.logical_or_(force_ok).logical_and_(self.duration > 0)
+    return tap.sum(-1).float()
+
+
 class _DescentReference:
   """A training-only swing reference, independent of the landing reward targets."""
 
-  def __init__(self, env, sites, duration: float):
+  # Median flight of the rear feet on successful C-4500 descents at 0.8 m/s.
+  _HEIGHT_DURATION = 0.32
+
+  def __init__(self, env, sites, duration: float, rear_margin: float = 0.0,
+               landing_riser_margin: float = 0.0):
     self.dt = env.step_dt
     self.duration = duration
+    self.rear_margin = rear_margin
+    self.landing_riser_margin = landing_riser_margin
     self.distances = torch.linspace(0.04, 0.56, 14, device=env.device)
     self.rear = torch.tensor([s in ("RR", "RL") for s in sites], device=env.device)
+    self.timeout = torch.full_like(self.rear, 1.25 * duration, dtype=torch.float)
+    if rear_margin > 0:
+      self.timeout[self.rear] = 1.25 * max(duration, self._HEIGHT_DURATION)
     shape = (env.num_envs, len(sites))
     self.age = torch.zeros(shape, device=env.device)
     self.active = torch.zeros_like(self.age, dtype=torch.bool)
@@ -960,6 +1025,11 @@ class _DescentReference:
       & (tread.level == source.level[:, None] - 1) & (drop > 0)
       & (tread.edge_distance >= margin) & (planar_sq + dz.square() <= reach**2)
     )
+    if self.rear_margin > 0 or self.landing_riser_margin > 0:
+      # The landing margin does not change the height trajectory's clearance gate.
+      distance = stairs.higher_riser_distance(xy)
+      valid &= distance >= self.landing_riser_margin
+      valid &= ~self.rear[feet, None] | (distance >= self.rear_margin)
     # Prefer safe positions near the projected hip at touchdown.
     pick = planar_sq.masked_fill(~valid, torch.inf).argmin(-1)
     rows = torch.arange(len(ids), device=ids.device)
@@ -970,10 +1040,13 @@ class _DescentReference:
     self.age[ids, feet] = 0
     self.active[ids, feet] = valid.any(-1)
 
-  def cost(self, env, swing, foot, vz, over_lower, landing_speed):
+  def cost(self, env, swing, foot, vz, over_lower, landing_speed, *, front_enabled=True,
+           riser_distance=None):
     self.active &= swing
+    if not front_enabled:
+      self.active &= self.rear
     self.age.add_(self.dt)
-    self.active &= self.age <= 1.25 * self.duration
+    self.active &= self.age <= self.timeout
     u = (self.age / self.duration).clamp(max=1.0)
     # Cubic Bezier with zero endpoint speeds. Move the rear paw forward
     # early, leaving time to lower it. Never pull a leading paw backwards.
@@ -990,14 +1063,51 @@ class _DescentReference:
     excess = ((-vz - limit) / 1.5).clamp(0, 1).square()
     rear = self.active & self.rear
     front = self.active & ~self.rear & over_lower & (gap < 0.10)
+    log = env.extras["log"]
+    if self.rear_margin > 0:
+      assert riser_distance is not None
+      # Preserve forward progress and allow lateral adjustment for balance.
+      delta = foot[..., :2] - self.start[..., :2]
+      lateral = (delta - advance[..., None] * direction).norm(dim=-1)
+      lateral_cost = ((lateral - 0.05) / 0.05).clamp(0, 1).square()
+      clearance = torch.where(over_lower, riser_distance, 0.0)
+      target_z = _rear_swing_height(
+        self.start[..., 2], self.goal[..., 2], self.age / self._HEIGHT_DURATION,
+        clearance, self.rear_margin,
+      )
+      # A low paw risks clipping the edge. Allow extra height so an early
+      # descent is never needed just to keep up with a clock.
+      error = target_z - foot[..., 2]
+      deficit = (error - 0.01).clamp_min(0)
+      excess_z = torch.where(over_lower, (-error - 0.03).clamp_min(0), 0.0)
+      height_cost = ((deficit + excess_z) / 0.05).clamp(max=1).square()
+      log["Metrics/stair_descent/ref_rear_height_cost"] = (
+        torch.where(rear, height_cost, 0.0).sum(-1).mean()
+      )
+      log["Metrics/stair_descent/ref_rear_lateral_cost"] = (
+        torch.where(rear, lateral_cost, 0.0).sum(-1).mean()
+      )
+      lag = (lag + 0.5 * height_cost + 0.25 * lateral_cost).clamp(max=1)
     rear_cost = torch.where(rear, lag, 0.0).sum(-1)
     front_cost = torch.where(front, excess, 0.0).sum(-1)
-    log = env.extras["log"]
     log["Metrics/stair_descent/ref_rear_active"] = rear.float().sum(-1).mean()
     log["Metrics/stair_descent/ref_front_active"] = front.float().sum(-1).mean()
     log["Metrics/stair_descent/ref_rear_cost"] = rear_cost.mean()
     log["Metrics/stair_descent/ref_front_cost"] = front_cost.mean()
     return rear_cost + front_cost
+
+
+def _descending_riser_cost(
+  distance: torch.Tensor, margin: float, gap: torch.Tensor, vz: torch.Tensor,
+  progressing: torch.Tensor, tread: _StairTread, source_tile: torch.Tensor,
+  source_level: torch.Tensor,
+) -> torch.Tensor:
+  """Per-foot clearance cost in the last 8 cm of descent, including skipped steps."""
+  descending = (
+    progressing & tread.valid & (tread.tile == source_tile)
+    & (tread.level < source_level) & (vz < 0) & (gap >= 0) & (gap < 0.08)
+  )
+  return torch.where(descending, (1 - distance / margin).clamp(0, 1), 0.0)
 
 
 class stair_foothold_reward(ManagerTermBase):
@@ -1074,10 +1184,29 @@ class stair_foothold_reward(ManagerTermBase):
     self._liftoff_tile = torch.full_like(self._target_tile, -1)
     self._liftoff_level = torch.zeros_like(self._target_tile)
     self._reference = None
+    approach_margin = params.get("approach_riser_margin", 0.0)
+    if approach_margin and not (
+      approach_margin > 0 and params["direction"] == "down"
+      and params.get("approach_height", 0.0) > 0
+    ):
+      raise ValueError("Four-foot riser approach requires a positive margin and descent approach.")
+    self._landing_riser_margin = params.get("landing_riser_margin", 0.0)
+    if self._landing_riser_margin and not (
+      self._landing_riser_margin > 0 and params["direction"] == "down"
+      and params.get("approach_height", 0.0) > 0
+    ):
+      raise ValueError("Landing riser clearance requires a positive margin and descent approach.")
+    rear_3d = params.get("rear_swing_3d", False)
+    if rear_3d and (params.get("reference_scale", 0) <= 0 or params.get("rear_riser_margin", 0) <= 0):
+      raise ValueError("3D rear guidance needs a positive reference scale and riser margin.")
     if params.get("reference_scale", 0.0) > 0:
       if params["direction"] != "down" or params.get("approach_height", 0) <= 0:
         raise ValueError("Swing references require the stair descent approach term.")
-      self._reference = _DescentReference(env, asset_cfg.site_names, params["swing_time"])
+      self._reference = _DescentReference(
+        env, asset_cfg.site_names, params["swing_time"],
+        params["rear_riser_margin"] if rear_3d else 0.0,
+        self._landing_riser_margin,
+      )
     self._allow_drop = params.get("hip_drop_allowance", 0.0)
     self._search_offsets = torch.linspace(-0.12, 0.12, 7, device=env.device)
     if self._allow_drop:
@@ -1086,9 +1215,14 @@ class stair_foothold_reward(ManagerTermBase):
     self._rear_support_steps: torch.Tensor | None = None
     self._front_load_steps: torch.Tensor | None = None
     rear_support_enabled = params.get("rear_support_scale", 0.0) > 0.0
+    self._retouch = None
+    if params.get("rear_retouch_scale", 0.0) > 0:
+      if not rear_3d or self._support_sensor is None:
+        raise ValueError("Rear retouch detection requires 3D guidance and a support sensor.")
+      self._retouch = _RearRetouch(env)
     self._rear_step: _DescentRearStep | None = None
     rear_step_enabled = params.get("rear_step_scale", 0.0) > 0.0
-    if rear_support_enabled or rear_step_enabled:
+    if rear_support_enabled or rear_step_enabled or params.get("rear_riser_margin", 0.0) > 0:
       if params["direction"] != "down" or self._support_sensor is None:
         raise ValueError("Rear-leg rewards require descent and a support force sensor.")
       site_names = list(asset_cfg.site_names)
@@ -1102,7 +1236,9 @@ class stair_foothold_reward(ManagerTermBase):
       self._rear_support_steps = torch.zeros_like(self._handoff_steps)
       self._front_load_steps = torch.zeros_like(self._handoff_steps)
     if rear_step_enabled:
-      self._rear_step = _DescentRearStep(env, self._front_feet, self._rear_feet)
+      self._rear_step = _DescentRearStep(
+        env, self._front_feet, self._rear_feet, self._landing_riser_margin
+      )
 
   def reset(self, env_ids: torch.Tensor | slice | None = None) -> None:
     ids = slice(None) if env_ids is None else env_ids
@@ -1124,6 +1260,8 @@ class stair_foothold_reward(ManagerTermBase):
       self._front_load_steps[ids] = 0
     if self._rear_step is not None:
       self._rear_step.reset(ids)
+    if self._retouch is not None:
+      self._retouch.reset(ids)
     if self._reference is not None:
       self._reference.active[ids] = False
       self._reference.age[ids] = 0
@@ -1179,6 +1317,8 @@ class stair_foothold_reward(ManagerTermBase):
       & (reach_sq <= max_leg_reach**2)
       & (ahead > 0)
     )
+    if self._landing_riser_margin > 0:
+      feasible &= self._stairs.higher_riser_distance(candidates) >= self._landing_riser_margin
     level_change = 1 if direction == "up" else -1
     level_delta = tread.level - source.level[:, None]
     adjacent = feasible & (level_delta == level_change)
@@ -1287,10 +1427,16 @@ class stair_foothold_reward(ManagerTermBase):
     support_slip_steps: int = 0,
     double_step_max_height: float = 0.0,
     rear_support_scale: float = 0.0,
+    rear_retouch_scale: float = 0.0,
     rear_step_scale: float = 0.0,
     hip_drop_allowance: float = 0.0,
     impact_threshold: float = 0.0,
     reference_scale: float = 0.0,
+    reference_front_enabled: bool = True,
+    rear_riser_margin: float = 0.0,
+    landing_riser_margin: float = 0.0,
+    approach_riser_margin: float = 0.0,
+    rear_swing_3d: bool = False,
   ) -> torch.Tensor:
     del sensor_name, asset_cfg, calf_sensor_name, support_sensor_name
     if self._stairs.edge_half_sizes is None:
@@ -1359,6 +1505,12 @@ class stair_foothold_reward(ManagerTermBase):
       & ((contact[..., 2] - observed.height).abs() <= 0.025)
     )
     safe_tread_contact = tread_contact & (observed.edge_distance >= edge_margin)
+    riser_distance = None
+    if landing_riser_margin > 0:
+      # A foot inside the landing radius can still be too close to the uphill
+      # riser. Check all four actual foot centres throughout support confirmation.
+      riser_distance = self._stairs.higher_riser_distance(foot[..., :2])
+      safe_tread_contact &= riser_distance >= landing_riser_margin
     safe_support = safe_tread_contact & (observed.tile == self._target_tile)
     target_error_sq = (contact[..., :2] - self._target[..., :2]).square().sum(dim=-1)
     on_target = (
@@ -1513,15 +1665,67 @@ class stair_foothold_reward(ManagerTermBase):
       ).sum(dim=-1)
       env.extras["log"]["Metrics/stair_descent/approach_cost"] = approach_cost.mean()
       env.extras["log"]["Metrics/stair_descent/stable_landings"] = landings.mean()
-      if self._reference is not None:
+      if self._reference is not None or rear_riser_margin > 0 or approach_riser_margin > 0:
         over_lower = (
           observed.valid & (observed.tile == self._liftoff_tile)
           & (observed.level == self._liftoff_level - 1)
         )
+        vz = self._robot.data.site_lin_vel_w[:, self._site_ids, 2]
+      if approach_riser_margin > 0:
+        # Replace the rear-only approach cost to avoid double counting. Keep
+        # the 3D swing reference and its original descent timing unchanged.
+        if riser_distance is None:
+          riser_distance = self._stairs.higher_riser_distance(foot[..., :2])
+        costs = _descending_riser_cost(
+          riser_distance, approach_riser_margin,
+          foot[..., 2] - self._foot_radius - observed.height, vz,
+          moving & ~supporting & (swing_progress > 0), observed,
+          self._liftoff_tile, self._liftoff_level,
+        )
+        landing_score = landing_score - costs.sum(-1)
+        log = env.extras["log"]
+        log["Metrics/stair_descent/approach_riser_cost"] = costs.sum(-1).mean()
+        skipped = observed.level < self._liftoff_level - 1
+        log["Metrics/stair_descent/skipped_riser_cost"] = (costs * skipped).sum(-1).mean()
+      elif rear_riser_margin > 0:
+        # Only during descent toward the next tread. Keep the original
+        # four-foot contact edge penalty independent of this swing cost.
+        gap = foot[..., 2] - self._foot_radius - observed.height
+        approaching = (
+          moving & ~supporting & over_lower & (swing_progress > 0)
+          & (vz < 0) & (gap >= 0) & (gap < approach_height)
+        )
+        if rear_swing_3d:
+          if riser_distance is None:
+            riser_distance = self._stairs.higher_riser_distance(foot[..., :2])
+          distance = riser_distance[:, self._rear_feet]
+        else:
+          distance = self._stairs.higher_riser_distance(foot[:, self._rear_feet, :2])
+        shortfall = (1 - distance / rear_riser_margin).clamp(0, 1)
+        riser_cost = torch.where(approaching[:, self._rear_feet], shortfall, 0.0).sum(-1)
+        env.extras["log"]["Metrics/stair_descent/rear_riser_cost"] = riser_cost.mean()
+        landing_score = landing_score - riser_cost
+      if self._reference is not None:
+        if self._retouch is not None:
+          assert has_support_force is not None
+          # Before cost() clears the swing on touchdown, check that the paw
+          # had a reachable lower goal and returned to its original tread.
+          ref = self._reference
+          rear = self._rear_feet
+          start = (
+            touchdown & tread_contact & ref.active & (ref.age <= 0.04 + 1e-6)
+            & (observed.tile == self._liftoff_tile)
+            & (observed.level == self._liftoff_level)
+          )
+          taps = self._retouch.update(
+            start[:, rear], supporting[:, rear], has_support_force[:, rear], moving,
+          )
+          landing_score = landing_score - rear_retouch_scale * taps
+          env.extras["log"]["Metrics/stair_descent/rear_retouch"] = taps.mean()
         cost = self._reference.cost(
-          env, eligible & ~supporting, foot,
-          self._robot.data.site_lin_vel_w[:, self._site_ids, 2],
+          env, eligible & ~supporting, foot, vz,
           over_lower, max_touchdown_speed,
+          front_enabled=reference_front_enabled, riser_distance=riser_distance,
         )
         landing_score = landing_score - reference_scale * cost
       return landing_score - approach_cost

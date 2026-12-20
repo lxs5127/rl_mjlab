@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 mode=${1:-single}
-if [[ "$mode" != single && "$mode" != b2 && "$mode" != ablation ]]; then
-  echo "Usage: bash $0 [single|b2|ablation]" >&2
+if [[ "$mode" != single && "$mode" != b2 && "$mode" != ablation && "$mode" != c15 ]]; then
+  echo "Usage: bash $0 [single|b2|ablation|c15]" >&2
   exit 2
 fi
 export PYTHONUNBUFFERED=1 OMP_NUM_THREADS=1 MUJOCO_GL=egl
@@ -21,6 +21,11 @@ if [[ "$mode" == b2 ]]; then
   flat_task=Unitree-GO2-B2-Flat-Pretrain
   rough_task=Unitree-GO2-B2-Rough
   flat_name=server_b2_flat2k
+elif [[ "$mode" == c15 ]]; then
+  flat_task=Unitree-GO2-C15-Flat-Pretrain
+  rough_task=Unitree-GO2-C15-Rough
+  flat_name=server_c15_flat2k
+  common+=(--agent.seed 42)
 fi
 echo "$(date -Is) Starting $flat_task from scratch"
 python scripts/train.py "$flat_task" "${common[@]}" --agent.resume False --agent.max-iterations 2000 --agent.run-name "${flat_name}_$tag" --env.sim.nan-guard.output-dir "$out/nan_flat" 2>&1 | tee "$out/flat.log" >&3
@@ -46,6 +51,17 @@ if [[ "$mode" == single ]]; then
   train_rough rough True
 elif [[ "$mode" == b2 ]]; then
   train_rough b2_rough True
+elif [[ "$mode" == c15 ]]; then
+  train_rough c15_rough True
+  # Keep intermediate snapshots in the comparison in case the gait regresses.
+  rough_dir=${checkpoints[0]%/*}
+  for height in 10 15; do
+    echo "$(date -Is) Evaluating $height cm stairs"
+    python scripts/go2_server/compare.py "$rough_dir"/model_{11000,15000,18000,19999}.pt \
+      --ablation --height-cm "$height" --speeds 0.6 0.8 1.0 --trials 100 --seed 2026 \
+      --contact-details --output "$out/eval_${height}cm" 2>&1 | tee "$out/eval_${height}cm.log" >&3
+    echo "Results saved to $out/eval_${height}cm/results.csv"
+  done
 else
   baseline=logs/rsl_rl/go2_velocity/2026-12-16_01-12-32_server_rough18k_20261216_003953_1443/model_19999.pt
   if [[ -s "$baseline" ]]; then
