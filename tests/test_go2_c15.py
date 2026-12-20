@@ -24,13 +24,16 @@ class ServerC15Test(unittest.TestCase):
   def test_c_rewards_and_terrain(self):
     local = load_env_cfg("Unitree-GO2-Descent-Reset")
     rough = load_env_cfg("Unitree-GO2-C15-Rough")
-    for name, proportion in (("pyramid_stairs", 0.6), ("pyramid_stairs_inv", 0.2)):
-      stairs = rough.scene.terrain.terrain_generator.sub_terrains[name]
-      self.assertEqual(stairs.step_height_range, (0.0, 0.15))
-      self.assertEqual(stairs.proportion, proportion)
-      self.assertEqual(
-        local.scene.terrain.terrain_generator.sub_terrains[name].step_height_range, (0.0, 0.1)
-      )
+    types = rough.scene.terrain.terrain_generator.sub_terrains
+    self.assertEqual(
+      {name: terrain.proportion for name, terrain in types.items()},
+      {"flat": 0.1, "pyramid_stairs": 0.4, "pyramid_stairs_inv": 0.4, "wave_terrain": 0.1},
+    )
+    for name, local_share in (("pyramid_stairs", 0.6), ("pyramid_stairs_inv", 0.2)):
+      self.assertEqual(types[name].step_height_range, (0.0, 0.15))
+      local_stairs = local.scene.terrain.terrain_generator.sub_terrains[name]
+      self.assertEqual(local_stairs.proportion, local_share)
+      self.assertEqual(local_stairs.step_height_range, (0.0, 0.1))
     self.assertEqual(rough.curriculum["command_vel"].params["max_forward_speed"], 1.2)
     self.assertEqual(rough.rewards["stair_descent_calf_clearance"].params["clearance_margin"], 0.03)
     params = rough.rewards["stair_descent_foothold"].params

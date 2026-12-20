@@ -436,7 +436,9 @@ def unitree_go2_c15_env_cfg(
     terrain = cfg.scene.terrain
     assert terrain is not None and terrain.terrain_generator is not None
     for name in ("pyramid_stairs", "pyramid_stairs_inv"):
-      terrain.terrain_generator.sub_terrains[name].step_height_range = (0.0, 0.15)
+      stairs = terrain.terrain_generator.sub_terrains[name]
+      stairs.proportion = 0.40
+      stairs.step_height_range = (0.0, 0.15)
     cfg.rewards["stair_descent_calf_clearance"].params["clearance_margin"] = 0.03
     cfg.rewards["stair_descent_foothold"].params.update(
       reference_front_enabled=False, rear_riser_margin=0.06, rear_swing_3d=True,
